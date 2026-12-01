@@ -103,6 +103,7 @@ class AccountProgressWidgetTests(unittest.TestCase):
         import time
         from pathlib import Path
         from PySide6.QtCore import QRect
+        from PySide6.QtTest import QTest
         from test_modern_feature_reflow import ModernFeatureReflowTests
 
         helper = ModernFeatureReflowTests()
@@ -128,6 +129,7 @@ class AccountProgressWidgetTests(unittest.TestCase):
                     timer.stop()
                 window.navigate_to_page_label('下载队列')
                 view = window.queue_monitor_widget
+                scroll = helper._page(window, '下载队列').scroll
                 for mode in (ThemeMode.LIGHT, ThemeMode.DARK):
                     window._modern_theme.set_mode(mode)
                     for width in (1279, 2560):
@@ -139,9 +141,7 @@ class AccountProgressWidgetTests(unittest.TestCase):
                                 view.render(window._queue_monitor_state, phase=phase,
                                             status='正在汇总' if phase else '下载中',
                                             current='合成任务.json', account_progress=snapshot)
-                                self.app.processEvents()
-                                view.adjustSize()
-                                self.app.processEvents()
+                                QTest.qWait(25)
                                 panel = view.account_progress
                                 frame = panel.notice
                                 self.assertGreater(panel.geometry().top(),
@@ -157,6 +157,9 @@ class AccountProgressWidgetTests(unittest.TestCase):
                                 if not frame.isVisible():
                                     continue
                                 text = panel.notice_text
+                                # Follow the page's normal scroll path to inspect the painted text.
+                                scroll.ensureWidgetVisible(text, 0, 4)
+                                self.app.processEvents()
                                 self.assertGreater(panel.help.geometry().top(), frame.geometry().bottom(),
                                                    (name, frame.geometry(), panel.help.geometry()))
                                 content = text.contentsRect()

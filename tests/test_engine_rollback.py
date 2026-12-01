@@ -44,9 +44,6 @@ from douk_manager.operation import OperationContext, TaskCancelled
 from douk_manager.startup import StartupState
 
 
-RUNTIME_ROOT = Path(__file__).resolve().parents[2] / "v016-runtime" / "tmp"
-
-
 def make_paths(base: Path) -> ManagedPaths:
     engine_root = base / "engine"
     volume = engine_root / "_internal" / "Volume"
@@ -122,8 +119,7 @@ def rollback_point(integrity: RollbackIntegrity) -> EngineRollbackPoint:
 
 class EngineRollbackTests(unittest.TestCase):
     def temporary_directory(self):
-        RUNTIME_ROOT.mkdir(parents=True, exist_ok=True)
-        return tempfile.TemporaryDirectory(dir=RUNTIME_ROOT)
+        return tempfile.TemporaryDirectory()
 
     def test_can_apply_is_the_single_gate_for_all_integrity_states(self) -> None:
         expected = {

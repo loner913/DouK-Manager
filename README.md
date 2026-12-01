@@ -251,8 +251,10 @@ python main.py
 运行自动测试：
 
 ```powershell
-python -m unittest discover -s tests -v
+python -B -X utf8 tests/run_suite.py
 ```
+
+测试入口会为每次运行在仓库的 `.test-runs/` 下创建独立目录，并将管理器数据、界面状态和临时文件指向该目录。Qt 测试以离屏方式运行。可在命令末尾加上测试模块或用例名来运行指定测试。
 
 ## Windows 便携版构建
 

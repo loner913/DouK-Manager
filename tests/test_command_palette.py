@@ -20,7 +20,7 @@ from douk_manager.ui.dialogs.command_palette import CommandPalette
 
 class SearchIndexTests(unittest.TestCase):
     def _temporary_directory(self):
-        return tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1])
+        return tempfile.TemporaryDirectory()
 
     def _paths(self, root: Path) -> SimpleNamespace:
         master = root / "engine" / "_internal" / "Volume" / "settings_master.json"
@@ -89,7 +89,7 @@ class CommandPaletteTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def _temporary_directory(self):
-        return tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1])
+        return tempfile.TemporaryDirectory()
 
     def test_event_filter_rejects_layout_items_and_preserves_search_keys(self) -> None:
         with self._temporary_directory() as directory:

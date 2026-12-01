@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
@@ -120,14 +121,14 @@ class ModernUiShellTests(unittest.TestCase):
         original_font = QFont(self.app.font())
         messages = []
         previous_handler = qInstallMessageHandler(lambda kind, context, message: messages.append(message))
-        window = None
         try:
             self.app.setStyle("windows11")
             pixel_font = QFont("Segoe UI")
             pixel_font.setPixelSize(13)
             self.app.setFont(pixel_font)
-            with tempfile.TemporaryDirectory() as directory:
+            with tempfile.TemporaryDirectory() as directory, ExitStack() as cleanup:
                 window = self._window(Path(directory))
+                cleanup.callback(self._dispose_window, window)
                 self.assertIsNone(window._modern_shell_install_error)
                 self.assertEqual(self.app.font(), pixel_font)
                 for label in ("总览", "结果看板", "日志定位", "观察名单", "账号审计", "设置"):
@@ -138,11 +139,7 @@ class ModernUiShellTests(unittest.TestCase):
                     combo.style().pixelMetric(QStyle.PixelMetric.PM_MenuButtonIndicator, None, combo)
                     self.assertEqual(combo.font(), before)
                 self.assertFalse(any("QFont" in message for message in messages), messages)
-                self._dispose_window(window)
-                window = None
         finally:
-            if window is not None:
-                self._dispose_window(window)
             self.app.setFont(original_font)
             self.app.setStyle(original_style)
             qInstallMessageHandler(previous_handler)

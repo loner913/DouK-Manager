@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from contextlib import ExitStack
 import unittest
 from unittest.mock import patch
 
@@ -36,13 +37,13 @@ class ControlDensitySizeWarningTests(unittest.TestCase):
             sys.stderr.write(message + '\n')
 
         previous = qInstallMessageHandler(collect)
-        window = None
         try:
             self.app.setStyle(style)
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                with patch.dict(os.environ, {'DOUK_MANAGER_UI_STATE_PATH': str(root/'ui.ini')}):
+                with patch.dict(os.environ, {'DOUK_MANAGER_UI_STATE_PATH': str(root/'ui.ini')}), ExitStack() as cleanup:
                     window = self._window(root)
+                    cleanup.callback(self._dispose_window, window)
                     self.assertIsNone(window._modern_shell_install_error)
                     for timer in (window._modern_status_timer, window.poll_timer,
                                   window.modern_overview._timer, window.modern_overview._clock_timer):
@@ -64,13 +65,19 @@ class ControlDensitySizeWarningTests(unittest.TestCase):
                             self.app.processEvents()
                             self.assertGreater(len(window._control_density.controls), 50)
                             for control in window._control_density.controls:
-                                self.assertEqual((control.height(), control.minimumHeight(),
-                                                  control.maximumHeight()), (height, height, height),
+                                self.assertEqual((control.minimumHeight(), control.maximumHeight()), (height, height),
                                                  (style, theme, width, control.objectName()))
                                 self.assertEqual(control.font().toString(), fonts[id(control)])
                             for page in ('账号任务', '下载队列', '账号审计', '观察名单', '设置', '总览'):
                                 window.navigate_to_page_label(page)
                                 self.app.processEvents()
+                                # Qt can defer the layout of widgets on inactive tabs.
+                                for control in window._control_density.controls:
+                                    if control.isVisible():
+                                        self.assertEqual(control.height(), height,
+                                                         (style, theme, width, control.objectName()))
+                            window.navigate_to_page_label('下载队列')
+                            self.app.processEvents()
                             for button in buttons[1:]:
                                 geometry = button.geometry()
                                 for active in (True, False, True, False):
@@ -81,11 +88,7 @@ class ControlDensitySizeWarningTests(unittest.TestCase):
                     self.assertEqual(window.task_expression.text(), 'A1-A50')
                     self.assertEqual(window.task_private_days.value(), 7)
                     self.assertEqual([spy.count() for spy in clicks], [0, 0, 0])
-                    self._dispose_window(window)
-                    window = None
         finally:
-            if window is not None:
-                self._dispose_window(window)
             self.app.setFont(original_font)
             self.app.setStyle(original_style)
             self.app.processEvents()

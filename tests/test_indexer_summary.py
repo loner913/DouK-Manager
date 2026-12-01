@@ -4,7 +4,7 @@ import json
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 from douk_manager.controller import ManagerController
 from douk_manager.integrations.indexer import IndexError, IndexResult, parse_index_output
@@ -82,16 +82,7 @@ class IndexSummaryTests(unittest.TestCase):
             with self.subTest(raw=raw), self.assertRaises(IndexError):
                 parse_index_output(raw)
 
-    def test_manager_no_longer_uses_bare_completed_messages(self) -> None:
-        controller = (
-            Path(__file__).parents[1] / "src" / "douk_manager" / "controller.py"
-        ).read_text(encoding="utf-8")
-        self.assertNotIn('messages.append("索引刷新：完成")', controller)
-        self.assertNotIn('messages.append("失效快捷方式清理：完成")', controller)
-        self.assertIn('display_summary("索引刷新")', controller)
-        self.assertIn('display_summary("失效快捷方式清理")', controller)
-
-    def test_post_action_returns_numeric_refresh_and_cleanup_messages(self) -> None:
+    def _controller(self) -> ManagerController:
         controller = ManagerController.__new__(ManagerController)
         controller.config = SimpleNamespace(
             screenshot_post_mode="none",
@@ -107,11 +98,21 @@ class IndexSummaryTests(unittest.TestCase):
         )
         controller.logger = Mock()
         controller.indexer = Mock()
-        refresh_result = IndexResult(0, "", _summary())
-        cleanup_result = IndexResult(0, "", _summary(Mode="ManualCleanup"))
-        controller.indexer.refresh.return_value = refresh_result
-        controller.indexer.cleanup.return_value = cleanup_result
+        controller.indexer.refresh.return_value = IndexResult(0, "", _summary())
+        controller.indexer.cleanup.return_value = IndexResult(0, "", _summary(Mode="ManualCleanup"))
+        return controller
 
+    def test_manager_logs_detailed_refresh_and_cleanup(self) -> None:
+        controller = self._controller()
+        controller.require_operational_ready = Mock()
+        refresh_result = controller.refresh_index()
+        cleanup_result = controller.cleanup_index()
+        expected = (*refresh_result.display_lines("索引刷新"),
+                    *cleanup_result.display_lines("失效快捷方式清理"))
+        self.assertEqual(controller.logger.info.call_args_list, [call(line) for line in expected])
+
+    def test_post_action_returns_numeric_refresh_and_cleanup_messages(self) -> None:
+        controller = self._controller()
         messages = controller.run_post_actions("queue")
 
         self.assertEqual(len(messages), 2)

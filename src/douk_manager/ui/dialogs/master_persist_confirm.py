@@ -73,7 +73,10 @@ class ContentSizedLabel(QLabel):
                     owner.setMinimumHeight(minimum)
                     owner.updateGeometry()
                 card = owner.parentWidget()
+                # The page's canvas sync owns the height once it fixes the card's
+                # bounds. Replacing just its minimum queues another layout request.
                 if (card is not None and isValid(card) and card.property('legacySectionCard')
+                        and card.minimumHeight() != card.maximumHeight()
                         and card.layout() is not None):
                     card_layout = card.layout()
                     card_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
