@@ -307,8 +307,65 @@ class StartupSafetyServiceTests(unittest.TestCase):
 
             self.assertTrue(result.success)
             self.assertEqual(result.stage, startup_module.StartupStage.SNAPSHOT)
-            self.assertEqual(result.health_snapshot, final_health)
+            self.assertEqual(result.health_snapshot, {
+                **final_health, "master_positions": 8, "master_valid_urls": 7,
+            })
             self.assertEqual(health.call_count, 2)
+
+    def test_startup_snapshot_counts_master_slots_and_nonempty_urls_readonly(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            service, engine, backup, probe_state, paths = self._service(Path(directory))
+            master = read_json(paths.master_settings)
+            master["accounts_urls"] = [
+                {"url": "https://example.test/user/disabled", "enable": False},
+                {"url": " https://example.test/user/enabled ", "enable": True},
+                {"url": "  "}, {},
+            ]
+            paths.master_settings.write_text(json.dumps(master), encoding="utf-8")
+            before = (paths.master_settings.read_bytes(), paths.master_settings.stat().st_mtime_ns)
+            engine.probe_external_running.return_value = self._probe(probe_state.SAFE)
+
+            result = service.run(generation=12, token=None)
+
+            self.assertTrue(result.success)
+            self.assertEqual(result.health_snapshot["master_positions"], 4)
+            self.assertEqual(result.health_snapshot["master_valid_urls"], 2)
+            self.assertEqual(before, (paths.master_settings.read_bytes(), paths.master_settings.stat().st_mtime_ns))
+            backup.create_critical_snapshot.assert_called_once()
+            self.assertEqual(engine.probe_external_running.call_count, 2)
+
+    def test_empty_master_is_known_zero_but_missing_or_invalid_list_is_unknown(self) -> None:
+        for master in ({"accounts_urls": []}, {}, {"accounts_urls": {}}):
+            with self.subTest(master=master), tempfile.TemporaryDirectory() as directory:
+                service, engine, _backup, probe_state, paths = self._service(Path(directory))
+                paths.master_settings.write_text(json.dumps(master), encoding="utf-8")
+                engine.probe_external_running.return_value = self._probe(probe_state.SAFE)
+
+                result = service.run(generation=12, token=None)
+
+                self.assertTrue(result.success)
+                if master == {"accounts_urls": []}:
+                    self.assertEqual(result.health_snapshot["master_positions"], 0)
+                    self.assertEqual(result.health_snapshot["master_valid_urls"], 0)
+                else:
+                    self.assertNotIn("master_positions", result.health_snapshot)
+                    self.assertNotIn("master_valid_urls", result.health_snapshot)
+                    self.assertIn("master_error", result.health_snapshot)
+
+    def test_diagnostic_read_failure_does_not_change_completed_startup_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            service, engine, backup, probe_state, _paths = self._service(Path(directory))
+            engine.probe_external_running.return_value = self._probe(probe_state.SAFE)
+            with patch.object(startup_module, "read_json", side_effect=OSError("synthetic read denied")):
+                result = service.run(generation=12, token=None)
+
+            self.assertTrue(result.success)
+            self.assertIs(result.state, startup_module.StartupState.READY)
+            self.assertNotIn("master_positions", result.health_snapshot)
+            self.assertNotIn("master_valid_urls", result.health_snapshot)
+            self.assertIn("synthetic read denied", result.health_snapshot["master_error"])
+            backup.create_critical_snapshot.assert_called_once()
+            engine.recover_batch_command_if_idle.assert_called_once()
 
     def test_configured_watchlist_uses_startup_six_file_snapshot_and_reopens_gate(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -672,3 +729,52 @@ class StartupSafetyServiceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class C2StartupActivationRecoveryTests(unittest.TestCase):
+    def scenario(self, root):
+        from douk_manager.core.interrupted_snapshot_store import InterruptedSnapshotStore
+        from douk_manager.core.resume_activation import ResumeActivation
+        from test_interrupted_queue import make_snapshot, uid
+        paths = make_test_paths(root, 8)
+        store = InterruptedSnapshotStore(paths.data / 'InterruptedSnapshots')
+        snapshot = make_snapshot(count=8)
+        store.capture_snapshot(snapshot)
+        activation = ResumeActivation(store, paths.active_settings)
+        before = paths.active_settings.read_bytes()
+        activation.activate_locked(snapshot.snapshot_id, uid(992), snapshot.templates[0].template_id,
+                                   snapshot.templates[0].configuration())
+        engine = Mock(spec=EngineService)
+        engine.probe_external_running.return_value = SimpleNamespace(state=engine_module.ProcessProbeState.SAFE, details='synthetic')
+        engine.recover_batch_command_if_idle.return_value = False
+        backup = Mock(spec=BackupService)
+        backup.create_critical_snapshot.return_value = paths.backups / 'synthetic'
+        service = startup_module.StartupSafetyService(paths=paths, engine=engine, backup=backup)
+        return paths, activation, before, service, engine, backup
+
+    def test_existing_startup_restores_bytes_before_backup_and_ready(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths, activation, before, service, engine, backup = self.scenario(Path(directory))
+            backup.validate_live_data.side_effect = lambda: self.assertEqual(paths.active_settings.read_bytes(), before)
+            result = service.run(1, None)
+            self.assertTrue(result.success)
+            self.assertFalse(activation.pending())
+
+    def test_foreign_active_config_enters_existing_readonly_exit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths, activation, before, service, engine, backup = self.scenario(Path(directory))
+            paths.active_settings.write_bytes(b'{"external":"new"}')
+            result = service.run(1, None)
+            self.assertFalse(result.success)
+            self.assertEqual(result.state, startup_module.StartupState.DEGRADED_READ_ONLY)
+            self.assertEqual(paths.active_settings.read_bytes(), b'{"external":"new"}')
+            backup.create_critical_snapshot.assert_not_called()
+
+    def test_unknown_process_does_not_restore_or_launch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths, activation, before, service, engine, backup = self.scenario(Path(directory))
+            current = paths.active_settings.read_bytes()
+            engine.probe_external_running.return_value = SimpleNamespace(state=engine_module.ProcessProbeState.UNKNOWN, details='synthetic')
+            result = service.run(1, None)
+            self.assertFalse(result.success)
+            self.assertEqual(paths.active_settings.read_bytes(), current)
+            engine.start.assert_not_called()

@@ -46,8 +46,8 @@ DEFAULT_MINIMUM_EVIDENCE_RUNS = 3
 # read-only evidence source supplies an unavailable account number.
 UNAVAILABLE_MARKERS: tuple[str, ...] = ()
 UNCERTAIN_EARLY_HISTORY_WARNING = (
-    "存在无法确认 A 编号对应关系的早期历史记录；"
-    "未配置证据起始时间点时不作猜测性排除。"
+    "早期历史中的 A 编号可能与当前账号不一致；"
+    "未设置证据起始时间时，不会按时间排除早期记录。"
 )
 NATIVE_LOG_DISABLED_WARNING = "未启用原生日志分析，可达性判定仅基于任务汇总。"
 NATIVE_LOG_NO_EVIDENCE_WARNING = (

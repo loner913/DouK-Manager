@@ -78,3 +78,7 @@ Startup 六文件保护、统一主题界面和完整使用手册，重点减少
 - 便携版验收应解压到隔离目录，不直接覆盖旧程序或正式运行目录；
 - 程序文件回退不能撤销新版本已经产生的业务写入，正式数据恢复须按对应备份单独判断；
 - 既有 v0.1.6 提交、文档、集成记录、Tag、Release 和 `main` 历史均不改写。
+
+## 版本级 E 收口附录（2026-09-16，追加）
+
+本发布说明前文保留为 E 之前的候选快照。PR #11 已合并到 `develop`，合并提交为 `bb71a8c28d86ea04da6c5ff73680ec497b3bf035`；Run `35032080545` 的 Test 与 Windows portable package 成功，`BUILD-INFO.txt` 为 Version `0.1.7` / Commit `bb71a8c`。Artifact 名称、摘要、未创建 Tag/Release 以及尚未进行本机部署的边界见 [V0.1.7 产品文档收口附录](docs/designs/v0.1.7/RELEASE-CLOSURE-ADDENDUM-2026-09-16.md)。

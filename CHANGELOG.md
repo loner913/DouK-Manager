@@ -187,3 +187,7 @@
 - 下载器单实例保护、正式 Volume 唯一性、主档 `enable` 永不随任务选择改变等安全边界。
 
 详细说明：[RELEASE-NOTES-v0.1.0.md](RELEASE-NOTES-v0.1.0.md)
+
+## V0.1.7 版本级 E 收口附录（2026-09-16，追加）
+
+本文件前文记录的是 E 之前的候选状态，历史文字保留。V0.1.7 已完成推送、PR Test、合并 `develop` 以及 `develop` Test + Windows portable package；当前提交、Artifact、未创建 Tag/Release 和后续部署边界见 [V0.1.7 产品文档收口附录](docs/designs/v0.1.7/RELEASE-CLOSURE-ADDENDUM-2026-09-16.md)。

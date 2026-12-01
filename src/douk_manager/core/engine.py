@@ -29,6 +29,7 @@ from douk_manager.core.download_summary import (
     snapshot_native_logs,
 )
 from douk_manager.core.json_store import read_json, write_json_atomic
+from douk_manager.core.download_progress import DownloadProgressSnapshot, ProgressSampler
 from douk_manager.core.locks import critical_section
 from douk_manager.core.log_stats import (
     LogStats,
@@ -83,6 +84,8 @@ class EngineRun:
     engine_exit_code: int | None = None
     result_review_waiting: bool = False
     interruption_detected: bool = False
+    resume_snapshot_id: str | None = None
+    resume_run_id: str | None = None
     _summary_lock: Lock = field(
         default_factory=Lock, init=False, repr=False, compare=False
     )
@@ -92,6 +95,10 @@ class EngineRun:
     _summary_write_error: SummaryWriteError | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    _progress_lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
+    _progress_sampler: ProgressSampler | None = field(default=None, init=False, repr=False, compare=False)
+    _progress_snapshot: DownloadProgressSnapshot | None = field(default=None, init=False, repr=False, compare=False)
+    _progress_released: bool = field(default=False, init=False, repr=False, compare=False)
 
     @property
     def selected_accounts(self) -> int:
@@ -319,12 +326,20 @@ class EngineService:
         *,
         pause_after_exit: bool = False,
         task_template: Path | None = None,
+        runtime_options: dict | None = None,
+        resume_service=None,
     ) -> EngineRun:
         if self.external_running():
             raise EngineError("下载引擎已经在运行。")
         display_template = (
             task_template.name if task_template else "current settings.json"
         )
+        options = runtime_options or {}
+        batch_accounts = options.get("batch_accounts", self.config.batch_accounts)
+        rest_seconds = options.get("rest_seconds", self.config.rest_seconds)
+        process = None
+        activated = False
+        task_log = self.paths.download_task_logs / f"DownloadTask_{datetime.now():%Y-%m-%d_%H-%M-%S-%f}.log"
         with critical_section(self.paths.lock_file):
             if self.external_running():
                 raise EngineError("下载引擎已经在运行。")
@@ -332,6 +347,17 @@ class EngineService:
             try:
                 if not self.paths.engine_exe.is_file():
                     raise EngineError(f"Engine is missing: {self.paths.engine_exe}")
+                if resume_service is not None:
+                    configuration, options = resume_service.resume_inputs_locked(read_json(self.paths.master_settings))
+                    batch_accounts = options.get("batch_accounts", self.config.batch_accounts)
+                    rest_seconds = options.get("rest_seconds", self.config.rest_seconds)
+                    ctx = resume_service.context
+                    # A durable intent exists before any active-file replacement.
+                    activated = True
+                    resume_service.activation.activate_locked(ctx.baseline.snapshot_id,
+                        ctx.confirmed.resume_run_id, ctx.current_template_id, configuration)
+                if type(batch_accounts) is not int or batch_accounts < 1 or type(rest_seconds) is not int or rest_seconds < 0:
+                    raise EngineError("INVALID_RUNTIME_OPTIONS")
                 active = read_json(self.paths.active_settings)
                 if active.get("run_command") != BATCH_RUN_COMMAND:
                     raise EngineError(
@@ -349,16 +375,16 @@ class EngineService:
                     {
                         "task_template": display_template,
                         "selected_accounts": selected_accounts,
-                        "batch_accounts": self.config.batch_accounts,
-                        "rest_seconds": self.config.rest_seconds,
+                        "batch_accounts": batch_accounts,
+                        "rest_seconds": rest_seconds,
                         "run_command": BATCH_RUN_COMMAND,
                         "pause_after_exit": pause_after_exit,
                     },
                     keep_latest=5,
                 )
                 env = os.environ.copy()
-                env["DOUK_ACCOUNT_BATCH_SIZE"] = str(self.config.batch_accounts)
-                env["DOUK_ACCOUNT_REST_SECONDS"] = str(self.config.rest_seconds)
+                env["DOUK_ACCOUNT_BATCH_SIZE"] = str(batch_accounts)
+                env["DOUK_ACCOUNT_REST_SECONDS"] = str(rest_seconds)
                 env["DOUK_MANAGER_BACKUP"] = str(snapshot)
                 creationflags = 0
                 command = [str(self.paths.engine_exe)]
@@ -405,17 +431,27 @@ class EngineService:
                         creationflags=creationflags,
                         **popen_options,
                     )
+                    started_at = datetime.now()
+                    # Retain ownership before subsequent logging/event IO can fail.
+                    self.current = EngineRun(process=process, started_at=started_at, task_log=task_log,
+                        planned_accounts=planned_accounts, native_log_snapshot=native_log_snapshot,
+                        native_log_dir=native_log_dir, mode=ENGINE_MODE_BATCH,
+                        pause_after_exit=pause_after_exit, task_template=display_template,
+                        completion_marker=completion_marker, review_control=review_control)
+                    if resume_service is not None:
+                        self.current.resume_snapshot_id = ctx.baseline.snapshot_id
+                        self.current.resume_run_id = ctx.confirmed.resume_run_id
+                        ctx.run = self.current
                 except OSError as exc:
                     raise EngineError(f"无法启动下载引擎：{exc}") from exc
-            except OSError as exc:
-                raise EngineError(f"无法准备下载引擎启动：{exc}") from exc
+            except Exception as exc:
+                if activated and process is None:
+                    resume_service.activation.recover_locked(engine_safe=True)
+                if isinstance(exc, OSError):
+                    raise EngineError(f"无法准备下载引擎启动：{exc}") from exc
+                raise
             finally:
                 engine_mutex.close()
-        task_log = (
-            self.paths.download_task_logs
-            / f"DownloadTask_{datetime.now():%Y-%m-%d_%H-%M-%S-%f}.log"
-        )
-        started_at = datetime.now()
         task_log.write_text(
             format_information(
                 "Started",
@@ -425,8 +461,8 @@ class EngineService:
                 f"Active settings: {self.paths.active_settings}",
                 f"run_command: {BATCH_RUN_COMMAND}",
                 f"Selected accounts: {selected_accounts}",
-                f"Pause every accounts: {self.config.batch_accounts}",
-                f"Pause seconds: {self.config.rest_seconds}",
+                f"Pause every accounts: {batch_accounts}",
+                f"Pause seconds: {rest_seconds}",
                 f"Pause after exit: {pause_after_exit}",
                 f"Backup: {snapshot}",
                 at=started_at,
@@ -436,20 +472,19 @@ class EngineService:
             + "\n",
             encoding="utf-8",
         )
-        self.current = EngineRun(
-            process=process,
-            started_at=started_at,
-            task_log=task_log,
-            planned_accounts=planned_accounts,
-            native_log_snapshot=native_log_snapshot,
-            native_log_dir=native_log_dir,
-            mode=ENGINE_MODE_BATCH,
-            pause_after_exit=pause_after_exit,
-            task_template=display_template,
-            completion_marker=completion_marker,
-            review_control=review_control,
-        )
         return self.current
+
+    def snapshot_run_stopped(self, run: EngineRun) -> bool:
+        """Fail closed: neither a wrapper exit nor an unknown probe is proof."""
+        return (self.current is run and run.mode == ENGINE_MODE_BATCH and not run.running
+                and self.probe_external_running().state is ProcessProbeState.SAFE)
+
+    def stop_for_snapshot(self, run: EngineRun, *, timeout: float = 15.0) -> bool:
+        if self.current is not run or run.mode != ENGINE_MODE_BATCH:
+            raise EngineError("SNAPSHOT_RUN_NOT_OWNED")
+        if run.running:
+            self._terminate_process_tree(run.process, timeout=timeout, force=True)
+        return self.snapshot_run_stopped(run)
 
     def start_monitor(self) -> EngineRun:
         """Launch the downloader's clipboard monitoring menu (run_command=6)."""
@@ -629,7 +664,8 @@ class EngineService:
                     + "\n"
                 )
         finally:
-            if self.current is target:
+            if self.current is target and not (isinstance(getattr(target, "resume_run_id", None), str)
+                                               and target.resume_run_id):
                 self.current = None
         return target.task_log
 
@@ -671,6 +707,37 @@ class EngineService:
             if any(marker in text for marker in self._EXPLICIT_INTERRUPTION_MARKERS):
                 return True
         return False
+
+    def sample_download_progress(self, run: EngineRun, *, drain=False) -> DownloadProgressSnapshot | None:
+        if run.mode != ENGINE_MODE_BATCH:
+            return None
+        if run._progress_released:
+            return run._progress_snapshot
+        if not run._progress_lock.acquire(blocking=drain):
+            return run._progress_snapshot
+        try:
+            if run._progress_sampler is None:
+                run._progress_sampler = ProgressSampler(
+                    run, batch_size=self.config.batch_accounts, rest_seconds=self.config.rest_seconds
+                )
+            run._progress_snapshot = run._progress_sampler.sample(
+                drain=drain, interrupted=run.interruption_detected,
+                exited=run.engine_exit_code is not None or not run.running,
+            )
+            return run._progress_snapshot
+        finally:
+            if run._progress_released and run._progress_sampler is not None:
+                run._progress_sampler.close()
+            run._progress_lock.release()
+
+    def release_download_progress(self, run: EngineRun) -> None:
+        run._progress_released = True
+        if run._progress_lock.acquire(blocking=False):
+            try:
+                if run._progress_sampler is not None:
+                    run._progress_sampler.close()
+            finally:
+                run._progress_lock.release()
 
     def recover_batch_command_if_idle(self) -> bool:
         """Repair a stale run_command=6 left by an earlier abnormal exit."""
@@ -728,6 +795,7 @@ class EngineService:
                 ):
                     break
             assert located is not None
+            self.sample_download_progress(run, drain=True)
             summary = parse_download_summary(run.planned_accounts, located, exit_code)
             block = format_summary_for_task_log(summary, ended_at)
             try:

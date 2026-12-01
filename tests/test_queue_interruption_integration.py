@@ -1,0 +1,604 @@
+from contextlib import contextmanager
+from datetime import datetime
+import os
+from threading import Event, get_ident
+import time
+import unittest
+from types import SimpleNamespace as NS
+from unittest.mock import Mock, patch
+from douk_manager.controller import ManagerController, ControllerError
+from douk_manager.gui import MainWindow
+from douk_manager.core.queue_interruption_service import QueueInterruptionService
+from test_resume_activation import C2Fixture
+from test_engine_resume import prepared_service
+from test_interrupted_evidence import summary
+from test_interrupted_queue import uid
+from douk_manager.background import TaskRejectedError
+from douk_manager.config import AppConfig
+from douk_manager.core.download_summary import DownloadSummary, LocatedNativeLogs
+from douk_manager.core.engine import EngineRun, ProcessProbe, ProcessProbeState
+from douk_manager.core.json_store import write_json_atomic
+from douk_manager.core.locks import critical_section
+from douk_manager.core.resume_activation import ResumeActivation
+from douk_manager.startup import StartupState
+from douk_manager.ui_state import WindowStateStore
+from PySide6.QtCore import QSettings, QTimer
+from PySide6.QtWidgets import QApplication
+from tests.helpers import make_test_paths
+
+
+class ResumeDateControllerTests(C2Fixture):
+    def test_date_channel_is_independent_of_runtime_and_keeps_global_and_active_bytes(self):
+        from douk_manager.core.interrupted_evidence import final_evidence
+        from test_resume_dates import custom_dates
+        self.store.publish_final_evidence(self.snapshot.snapshot_id, final_evidence(self.snapshot,
+            current_template_id=self.snapshot.templates[0].template_id, summary=summary(), engine_stopped=True))
+        owner = object.__new__(ManagerController)
+        owner.interrupted_queue = QueueInterruptionService(self.store, self.activation)
+        owner._require_runtime_diagnostic = Mock(); owner.require_operational_ready = Mock()
+        owner.config = NS(batch_accounts=7, rest_seconds=5)
+        owner.tasks = NS(load_master=lambda: self.master)
+        tid = self.snapshot.templates[0].template_id
+        view = owner.preview_saved_queue(self.snapshot.snapshot_id, "current", date_rules={tid: custom_dates()})
+        self.assertEqual(view.plan.templates[0].run_options()["batch_accounts"], 7)
+        self.assertEqual(view.plan.templates[0].configuration()["accounts_urls"][0]["earliest"], "2026/10/01")
+        self.assertEqual(self.active.read_bytes(), self.before)
+        self.assertEqual(owner.config.rest_seconds, 5)
+        self.assertNotIn("date_rules", owner.preview_saved_queue(self.snapshot.snapshot_id).plan.to_dict())
+        with self.assertRaisesRegex(ValueError, "INVALID_DATE"):
+            owner.preview_saved_queue(self.snapshot.snapshot_id, date_rules={tid: dict(source="current", accounts_urls=[])})
+
+
+
+class QueueInterruptionIntegrationTests(C2Fixture):
+    def finish_abnormal_resume(self, *, stopped=True, restore_error=None):
+        from douk_manager.startup import StartupState
+        self.activate()
+        self.temporary_settings = self.active.read_bytes()
+        master, database = self.active.with_name("settings_master.json"), self.active.with_name("synthetic.db")
+        master.write_bytes(b'{"latest":"master"}')
+        database.write_bytes(b"latest synthetic database contents")
+        before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in (master, database)}
+        run = NS(resume_run_id=uid(800), _download_lifecycle_identity="synthetic-lifecycle")
+        service = QueueInterruptionService(self.store, self.activation)
+        service.phase, service.context = "RUNNING", NS(run=run, confirmed=None)
+        controller = object.__new__(ManagerController)
+        controller.interrupted_queue = service
+        controller.paths = NS(lock_file=self.root / "settings.lock")
+        controller.engine = NS(snapshot_run_stopped=Mock(return_value=stopped), external_running=Mock(return_value=False))
+        controller.startup_state = StartupState.READY
+        controller._download_lifecycle_active = True
+
+        def release():
+            self.assertEqual(self.active.read_bytes(), self.before)
+            self.assertFalse(self.activation.pending())
+            controller.release_download_lifecycle()
+
+        submit = Mock(return_value="restore-job")
+        window = NS(controller=controller, queue_cancel_requested=False, queue_active=True, queue_current=run,
+                    queue_pending=["later"], queue_output=object(), _record_task_elapsed=Mock(),
+                    _record_queue_elapsed=Mock(), _cleanup_completion_marker=Mock(), _apply_action_gate=Mock(),
+                    _append_info=Mock(), _release_download_lifecycle=Mock(side_effect=release),
+                    _submit_background=submit, _download_lifecycle_identity=run._download_lifecycle_identity)
+        with patch.object(self.activation, "recover_locked", wraps=self.activation.recover_locked,
+                          side_effect=restore_error) as recover:
+            MainWindow._finish_run_after_summary(window, run, NS(normal_exit=False))
+            MainWindow._finish_run_after_summary(window, run, NS(normal_exit=False))
+            submit.assert_called_once()
+            window._release_download_lifecycle.assert_not_called()
+            recover.assert_not_called()
+            (spec, execute), callbacks = submit.call_args
+            try:
+                execute(None)
+            except ControllerError as error:
+                callbacks["on_failure"](error)
+            else:
+                callbacks["on_success"](None)
+            window._release_download_lifecycle.assert_not_called()
+            callbacks["on_removed"]()
+            callbacks["on_removed"]()
+            if stopped:
+                recover.assert_called_once_with(engine_safe=True, expected_owner=(uid(800), None, None))
+            else:
+                recover.assert_not_called()
+        self.assertEqual({path: (path.read_bytes(), path.stat().st_mtime_ns) for path in before}, before)
+        self.assertFalse(window.queue_active)
+        self.assertIsNone(window.queue_current)
+        self.assertEqual(window.queue_pending, [])
+        return window, controller, service
+
+    def test_abnormal_resume_restores_active_settings_before_lifecycle_release(self):
+        window, controller, service = self.finish_abnormal_resume()
+        window._release_download_lifecycle.assert_called_once_with()
+        self.assertFalse(controller._download_lifecycle_active)
+        self.assertEqual(service.phase, "IDLE")
+        self.assertEqual(self.active.read_bytes(), self.before)
+
+    def test_abnormal_resume_unknown_stop_enters_review_without_restoring(self):
+        self.assert_abnormal_resume_review(stopped=False)
+
+    def test_abnormal_resume_restore_failure_enters_review_without_releasing(self):
+        self.assert_abnormal_resume_review(stopped=True, restore_error=OSError("synthetic restore failure"))
+
+    def assert_abnormal_resume_review(self, *, stopped, restore_error=None):
+        from douk_manager.startup import StartupState
+        window, controller, service = self.finish_abnormal_resume(stopped=stopped, restore_error=restore_error)
+        self.assertEqual(controller.startup_state, StartupState.DEGRADED_READ_ONLY)
+        self.assertEqual(controller.read_only_reason, "RESUME_ACTIVATION_REQUIRES_REVIEW")
+        self.assertEqual((service.phase, service.stopped), ("REVIEW_REQUIRED", stopped))
+        self.assertEqual(service.blocking, not stopped)
+        self.assertTrue(controller._download_lifecycle_active)
+        self.assertTrue(self.activation.pending())
+        self.assertEqual(self.active.read_bytes(), self.temporary_settings)
+        window._release_download_lifecycle.assert_not_called()
+        window._cleanup_completion_marker.assert_not_called()
+        window._apply_action_gate.assert_called_once()
+        self.assertIn("待核对", window._append_info.call_args.args[1])
+
+    def owner(self, service):
+        owner = object.__new__(ManagerController)
+        owner.interrupted_queue = service
+        owner.config = NS(screenshot_post_mode="off", index_post_mode="off", cleanup_after_index=False)
+        owner._download_lifecycle_active = True
+        owner.require_operational_ready = Mock()
+        owner.restore_resume_settings = Mock()
+        owner._organize_screenshots = Mock(return_value=NS(moved=3))
+        owner._refresh_index = Mock(return_value=NS(display_summary=lambda x:x))
+        owner._cleanup_index = Mock(return_value=NS(display_summary=lambda x:x))
+        return owner
+
+    def test_original_post_settings_are_passed_without_global_replacement(self):
+        service = prepared_service(self)
+        service.context.current_template_id = self.snapshot.templates[0].template_id
+        owner = self.owner(service)
+        old = owner.config
+        owner.run_post_actions("queue")
+        owner._organize_screenshots.assert_called_once()
+        self.assertEqual(owner._organize_screenshots.call_args.kwargs["post_options"]["screenshot_post_mode"], "queue")
+        self.assertIs(owner.config, old)
+        owner.run_post_actions("queue")
+        self.assertEqual(owner._organize_screenshots.call_count, 1)
+
+    def test_started_record_failure_prevents_actual_post_action(self):
+        service = prepared_service(self)
+        owner = self.owner(service)
+        service.post_event = Mock(side_effect=OSError("synthetic record failure"))
+        with self.assertRaises(OSError): owner.run_post_actions("queue")
+        owner._organize_screenshots.assert_not_called()
+
+    def test_completed_record_failure_is_not_blindly_replayed(self):
+        service = prepared_service(self)
+        owner = self.owner(service)
+        original = service.post_event
+        def writing(timing, action, status):
+            if status in {"COMPLETED", "FAILED"}: raise OSError("synthetic record failure")
+            return original(timing, action, status)
+        service.post_event = writing
+        with self.assertRaises(OSError): owner.run_post_actions("queue")
+        with self.assertRaisesRegex(ControllerError, "REQUIRES_REVIEW"): owner.run_post_actions("queue")
+        self.assertEqual(owner._organize_screenshots.call_count, 1)
+        self.assertEqual(self.store.post_states(self.snapshot.snapshot_id)[("queue", None, "screenshots")], "UNCERTAIN")
+
+    def test_late_completion_is_parked_before_finalized_flag(self):
+        service = QueueInterruptionService(self.store, self.activation)
+        service.bind(self.snapshot.templates)
+        run = NS(planned_accounts=(), _summary_result=summary())
+        service.bind_run(run, self.snapshot.templates[0].configuration(), "generation")
+        service.begin_capture(uid(881), "generation", Mock())
+        owner = NS(controller=NS(interrupted_queue=service))
+        MainWindow._finish_run_after_summary(owner, run, NS(normal_exit=True))
+        self.assertFalse(getattr(run, "_download_summary_business_finalized", False))
+        self.assertIs(service.deferred[0], run)
+
+    def test_barrier_blocks_next_template_post_and_lifecycle_release(self):
+        service = QueueInterruptionService(self.store, self.activation)
+        service.phase = "WAIT_EXIT"
+        owner = NS(controller=NS(interrupted_queue=service))
+        MainWindow._start_next_queue_item(owner)
+        MainWindow._run_post_actions_background(owner, "batch", None)
+        MainWindow._release_download_lifecycle(owner)
+        self.assertTrue(MainWindow._download_run_blocks_close(owner))
+
+    def test_submit_admission_failure_releases_only_capture_barrier(self):
+        service = QueueInterruptionService(self.store, self.activation)
+        service.phase = "CAPTURE_BARRIER"; service.operation_id = uid(882)
+        owner = NS(controller=NS(interrupted_queue=service), queue_output=object(),
+                   _submit_background=Mock(return_value=None), _append_info=Mock())
+        MainWindow._submit_interruption_stage(owner, "save", Mock())
+        self.assertEqual(service.phase, "RUNNING")
+        self.assertFalse(service.blocking)
+
+    def test_resume_has_safe_write_gate_and_owns_lease_after_event_failure(self):
+        service = prepared_service(self)
+        owner = self.owner(service)
+        run = NS(resume_run_id=service.context.confirmed.resume_run_id)
+        owner.engine = NS(start=Mock(return_value=run), current=run)
+        service.resume_started = Mock(side_effect=OSError("synthetic failure"))
+        with self.assertRaisesRegex(ControllerError, "REQUIRES_REVIEW"): owner.start_resume_download()
+        self.assertTrue(owner._download_lifecycle_active)
+        self.assertIs(owner.engine.current, run)
+
+    def test_cancel_poll_waits_for_restore_worker_removal(self):
+        service = QueueInterruptionService(self.store, self.activation)
+        run = NS(resume_run_id=uid(885), running=True, _download_lifecycle_identity="cancel-run")
+        calls = {}
+        def submit(spec, execute, **callbacks): calls.update(callbacks); return "synthetic-task"
+        owner = NS(queue_active=True, queue_current=run, queue_pending=["later"],
+            queue_pause_button=Mock(), queue_shutdown=Mock(), queue_output=object(),
+            _confirm_cancel_all_downloads=Mock(return_value=True), _submit_background=submit,
+            _download_lifecycle_identity=run._download_lifecycle_identity,
+            controller=NS(interrupted_queue=service, cancel_current_download=Mock()))
+        MainWindow._cancel_all_downloads(owner)
+        self.assertTrue(run._resume_exit_restore.pending)
+        MainWindow._poll_processes(owner)  # Must return before touching unrelated GUI state.
+        calls["on_success"](None)
+        calls["on_removed"]()
+        self.assertFalse(run._resume_exit_restore.pending)
+        self.assertTrue(run._resume_exit_restore.restored)
+
+    def test_late_restore_callbacks_do_not_finalize_a_replaced_lifecycle(self):
+        service = QueueInterruptionService(self.store, self.activation)
+        old = NS(resume_run_id=uid(885), _download_lifecycle_identity="old")
+        current = NS(resume_run_id=uid(887), _download_lifecycle_identity="new")
+        submit = Mock(return_value="restore-job")
+        owner = NS(queue_current=old, _download_lifecycle_identity="old", _submit_background=submit,
+                   queue_pending=["keep"], queue_output=object(), _append_info=Mock(),
+                   _cleanup_completion_marker=Mock(), _release_download_lifecycle=Mock(),
+                   controller=NS(interrupted_queue=service, restore_resume_settings=Mock(),
+                                 mark_resume_settings_for_review=Mock()))
+        self.assertTrue(MainWindow._submit_resume_exit_restore(owner, old, reason="异常中止"))
+        callbacks = submit.call_args.kwargs
+        owner.queue_current, owner._download_lifecycle_identity = current, "new"
+        callbacks["on_success"](None)
+        callbacks["on_failure"](RuntimeError("stale"))
+        callbacks["on_removed"]()
+        self.assertIs(owner.queue_current, current)
+        self.assertEqual(owner.queue_pending, ["keep"])
+        owner.controller.mark_resume_settings_for_review.assert_not_called()
+        owner._append_info.assert_not_called()
+        owner._cleanup_completion_marker.assert_not_called()
+        owner._release_download_lifecycle.assert_not_called()
+
+    def test_failed_archive_quarantines_old_queue_and_removed_is_once(self):
+        service = QueueInterruptionService(self.store, self.activation)
+        service.phase, service.stopped, service.operation_id = "REVIEW_REQUIRED", True, uid(886)
+        calls = {}
+        def submit(spec, execute, **callbacks): calls.update(callbacks); return "synthetic-task"
+        owner = NS(controller=NS(interrupted_queue=service), queue_output=object(),
+            queue_pending=["old-next"], queue_current=object(), queue_active=True,
+            _submit_background=submit, _append_info=Mock(), _release_download_lifecycle=Mock())
+        MainWindow._submit_interruption_stage(owner, "archive", Mock())
+        calls["on_removed"](); calls["on_removed"]()
+        self.assertEqual(owner.queue_pending, [])
+        self.assertFalse(owner.queue_active)
+        owner._release_download_lifecycle.assert_called_once()
+
+    def test_restore_conflict_enters_existing_readonly_state(self):
+        from douk_manager.startup import StartupState
+        self.activate()
+        self.active.write_bytes(b'{"external":"preserve"}')
+        owner = object.__new__(ManagerController)
+        owner.interrupted_queue = QueueInterruptionService(self.store, self.activation)
+        owner.paths = NS(lock_file=self.root / "settings.lock")
+        owner.engine = NS(snapshot_run_stopped=Mock(return_value=True), external_running=Mock(return_value=False))
+        owner.startup_state = StartupState.READY
+        with self.assertRaisesRegex(ControllerError, "REQUIRES_REVIEW"):
+            owner.restore_resume_settings(NS(resume_run_id=uid(800)))
+        self.assertEqual(owner.startup_state, StartupState.DEGRADED_READ_ONLY)
+        self.assertEqual(self.active.read_bytes(), b'{"external":"preserve"}')
+        self.assertTrue(self.activation.pending())
+
+    def test_admission_failure_before_save_compensates_without_stopping(self):
+        service = QueueInterruptionService(self.store, self.activation)
+        service.phase = "CAPTURE_BARRIER"
+        owner = object.__new__(ManagerController)
+        owner.interrupted_queue = service
+        owner.require_managed_runtime_control = Mock(side_effect=ControllerError("synthetic gate"))
+        owner.engine = NS(stop_for_snapshot=Mock())
+        with self.assertRaises(ControllerError): owner.save_queue_interruption(uid(891))
+        self.assertEqual(service.phase, "RUNNING")
+        owner.engine.stop_for_snapshot.assert_not_called()
+
+
+class ResumeExitCoordinatorTests(C2Fixture):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        super().setUp()
+        paths = make_test_paths(self.root / "gui-fixture", 20)
+        AppConfig(
+            engine_exe=str(paths.engine_exe), video_root=str(paths.video_root),
+            index_root=str(paths.index_root), old_screenshot_dir=str(self.root / "old-screenshots"),
+            collector_token="SYNTHETIC_ONLY",
+        ).save(paths.config_file)
+        with patch.dict(os.environ, {"DOUK_MANAGER_HOME": str(paths.root)}):
+            state = WindowStateStore(QSettings(str(self.root / "window.ini"), QSettings.Format.IniFormat))
+            self.window = MainWindow(window_state_store=state)
+        self.addCleanup(self.dispose_window)
+        self.window.poll_timer.stop()
+        self.controller = self.window.controller
+        self.controller.startup_state = StartupState.READY
+        # Preserve the real background status dispatch with only synthetic process state.
+        self.controller.runtime_status_snapshot = lambda **kw: self.controller.health(check_processes=False, **kw)
+        self.engine = self.controller.engine
+        self.engine.detect_interruption = Mock(return_value=False)
+        self.probe_threads = []
+        self.probe_state = ProcessProbeState.SAFE
+        self.engine.probe_external_running = self.sample_engine_processes
+        self.window._run_post_actions_background = Mock()
+        self.master_path, self.database = paths.master_settings, paths.database
+        write_json_atomic(self.master_path, self.master)
+        self.active = paths.active_settings
+        write_json_atomic(self.active, self.master)
+        self.before = self.active.read_bytes()
+        self.activation = ResumeActivation(self.store, self.active)
+        self.service = self.controller.interrupted_queue = prepared_service(self)
+        config, _ = self.service.resume_inputs_locked(self.master)
+        ctx = self.service.context
+        self.activation.activate_locked(ctx.baseline.snapshot_id, ctx.confirmed.resume_run_id,
+                                        ctx.current_template_id, config)
+        self.temporary = self.active.read_bytes()
+        self.protected = {p: p.read_bytes() for p in (self.master_path, self.database)}
+        self.process = NS(pid=777, returncode=1, send_signal=Mock(), wait=Mock(side_effect=self.stop_process),
+                          poll=lambda: self.process.returncode)
+        log = paths.download_task_logs / "DownloadTask_ResumeExit.log"
+        marker, review = log.with_suffix(".exit"), log.with_suffix(".review")
+        for path in (marker, review, log):
+            path.write_text("1\n", encoding="ascii")
+        self.run = self.engine.current = EngineRun(
+            self.process, datetime.now(), log, (), (), paths.download_task_logs,
+            completion_marker=marker, review_control=review,
+            resume_run_id=ctx.confirmed.resume_run_id, resume_snapshot_id=ctx.baseline.snapshot_id,
+        )
+        self.window.queue_current = self.run
+        self.window.queue_active = True
+        self.window.queue_pending[:] = ["synthetic-later-template"]
+        self.controller._download_lifecycle_active = True
+        self.service.resume_started(self.run)
+        self.window._mark_download_started(self.run)
+        self.window._confirm_cancel_all_downloads = Mock(return_value=True)
+        self.summary_result = DownloadSummary(0, (), (), (), {}, (), False, False, (),
+                                              LocatedNativeLogs((), "synthetic", False), 1)
+        self.engine.summarize_finished_run = Mock(return_value=self.summary_result)
+        self.window.show()
+
+    def sample_engine_processes(self):
+        self.probe_threads.append(get_ident())
+        return ProcessProbe(self.probe_state, "synthetic")
+
+    def stop_process(self, **_kwargs):
+        self.process.returncode = 1
+        return 1
+
+    def pump_until(self, predicate):
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if predicate():
+                return
+            time.sleep(0.005)
+        self.fail("Qt callback did not reach its expected state")
+
+    def dispose_window(self):
+        self.pump_until(lambda: not self.window.coordinator.has_active_tasks())
+        self.window.hide()
+        self.window.controller.begin_closing()
+        for handler in list(self.window.controller.logger.handlers):
+            self.window.controller.logger.removeHandler(handler)
+            handler.close()
+        self.window.deleteLater()
+        self.app.processEvents()
+
+    def assert_files(self, *, restored):
+        self.assertEqual(self.active.read_bytes(), self.before if restored else self.temporary)
+        self.assertEqual(self.activation.pending(), not restored)
+        self.assertEqual({p: p.read_bytes() for p in self.protected}, self.protected)
+        self.assertEqual(self.run.completion_marker.exists(), not restored)
+        self.assertEqual(self.run.review_control.exists(), not restored)
+
+    def assert_finished_and_close(self):
+        self.pump_until(lambda: not self.window.coordinator.has_active_tasks())
+        self.assert_files(restored=True)
+        self.assertFalse(self.controller._download_lifecycle_active)
+        self.assertIsNone(self.window.queue_current)
+        self.assertIsNone(self.window._download_lifecycle_identity)
+        self.assertFalse(self.window.queue_active)
+        self.assertEqual(self.window.queue_pending, [])
+        self.assertEqual(self.service.phase, "IDLE")
+        self.window._run_post_actions_background.assert_not_called()
+        self.assertTrue(self.probe_threads and all(t != get_ident() for t in self.probe_threads))
+        self.assertTrue(self.window.close())
+        self.assertIs(self.controller.startup_state, StartupState.CLOSING)
+
+    def assert_waiting_for_review(self, *, stopped):
+        self.pump_until(lambda: not self.window.coordinator.has_active_tasks())
+        self.assert_files(restored=False)
+        self.assertTrue(self.controller._download_lifecycle_active)
+        self.assertFalse(self.window.queue_active)
+        self.assertEqual(self.window.queue_pending, [])
+        self.assertEqual((self.service.phase, self.service.stopped), ("REVIEW_REQUIRED", stopped))
+        self.assertIs(self.controller.startup_state, StartupState.DEGRADED_READ_ONLY)
+        self.assertFalse(MainWindow._resume_ui_state(self.window)[0])
+        with self.assertRaises(ControllerError):
+            self.controller.require_safe_write()
+        self.window._run_post_actions_background.assert_not_called()
+
+    def test_cancel_when_process_exits_during_confirmation_keeps_gui_responsive_in_lock_wait(self):
+        self.process.returncode = None
+        self.window._confirm_cancel_all_downloads.side_effect = lambda: bool(self.stop_process())
+        entered, tick = Event(), Event()
+        lock_threads = []
+
+        @contextmanager
+        def observed_lock(path):
+            lock_threads.append(get_ident())
+            entered.set()
+            with critical_section(path):
+                yield
+
+        with critical_section(self.controller.paths.lock_file), patch("douk_manager.controller.critical_section", observed_lock):
+            self.window._cancel_all_downloads()
+            self.pump_until(entered.is_set)
+            QTimer.singleShot(0, tick.set)
+            self.pump_until(tick.is_set)
+            self.assertTrue(self.run._resume_exit_restore.pending)
+            self.assertEqual(self.active.read_bytes(), self.temporary)
+            with patch("douk_manager.gui.standard_message.information"):
+                self.assertFalse(self.window.close())
+            self.assertTrue(self.controller._download_lifecycle_active)
+            self.assertEqual(len(lock_threads), 1)
+            self.assertNotEqual(lock_threads[0], get_ident())
+        self.pump_until(lambda: not self.run._resume_exit_restore.pending)
+        self.window._poll_processes()
+        self.assert_finished_and_close()
+        self.process.send_signal.assert_not_called()
+        self.engine.summarize_finished_run.assert_called_once()
+
+    def test_abnormal_exit_summary_failure_recovers_before_cleanup_and_closes(self):
+        self.engine.summarize_finished_run.side_effect = OSError("synthetic summary failure")
+        self.window._poll_processes()
+        self.assert_finished_and_close()
+        self.engine.summarize_finished_run.assert_called_once()
+
+    def test_abnormal_exit_with_successful_summary_uses_background_restore(self):
+        self.window._poll_processes()
+        self.assert_finished_and_close()
+        self.engine.summarize_finished_run.assert_called_once()
+
+    def test_running_cancel_restores_once_even_when_its_summary_fails(self):
+        self.process.returncode = None
+        self.engine.summarize_finished_run.side_effect = OSError("synthetic summary failure")
+        with patch.object(self.controller, "restore_resume_settings", wraps=self.controller.restore_resume_settings) as restore:
+            self.window._cancel_all_downloads()
+            self.pump_until(lambda: not self.run._resume_exit_restore.pending)
+            self.assertTrue(self.controller._download_lifecycle_active)
+            self.assertTrue(self.run.completion_marker.exists())
+            self.window._poll_processes()
+            self.assert_finished_and_close()
+            restore.assert_called_once_with(self.run)
+        self.process.send_signal.assert_called_once()
+
+    def test_summary_removal_during_running_cancel_waits_for_recovery(self):
+        self.process.returncode = None
+        summarizing, finish_summary = Event(), Event()
+
+        def fail_summary(*_args):
+            summarizing.set()
+            if not finish_summary.wait(5):
+                raise RuntimeError("synthetic summary wait expired")
+            raise OSError("synthetic summary failure")
+
+        self.engine.summarize_finished_run.side_effect = fail_summary
+        self.addCleanup(finish_summary.set)
+        self.window._poll_processes()
+        self.pump_until(summarizing.is_set)
+        with patch.object(self.controller, "restore_resume_settings", wraps=self.controller.restore_resume_settings) as restore:
+            with critical_section(self.controller.paths.lock_file):
+                self.window._cancel_all_downloads()
+                finish_summary.set()
+                self.pump_until(lambda: self.run._resume_exit_restore.finish_reason == "已取消")
+                self.assertTrue(self.run._resume_exit_restore.pending)
+                self.assertTrue(self.controller._download_lifecycle_active)
+                self.assert_files(restored=False)
+            self.assert_finished_and_close()
+            restore.assert_called_once_with(self.run)
+
+    def test_cancel_after_exit_with_unknown_stop_preserves_transaction_and_markers(self):
+        self.probe_state = ProcessProbeState.UNKNOWN
+        self.window._cancel_all_downloads()
+        self.assert_waiting_for_review(stopped=False)
+        self.process.send_signal.assert_not_called()
+
+    def test_abnormal_exit_with_summary_and_restore_failure_keeps_review_state(self):
+        self.engine.summarize_finished_run.side_effect = OSError("synthetic summary failure")
+        with patch.object(self.activation, "_atomic", side_effect=OSError("synthetic restore failure")):
+            self.window._poll_processes()
+            self.assert_waiting_for_review(stopped=True)
+
+    def test_rejected_recovery_enters_review_without_writes(self):
+        with patch.object(self.window.coordinator, "start", side_effect=TaskRejectedError("synthetic admission denial")):
+            self.window._cancel_all_downloads()
+        self.assert_waiting_for_review(stopped=False)
+        self.assertEqual(self.probe_threads, [])
+
+    def test_other_template_transaction_is_preserved(self):
+        self.run.interrupted_template_id = self.snapshot.templates[-1].template_id
+        self.window._cancel_all_downloads()
+        self.assert_waiting_for_review(stopped=True)
+
+
+class C3SavedQueueFacadeTests(C2Fixture):
+    def service(self):
+        from douk_manager.core.interrupted_evidence import final_evidence
+        self.store.publish_final_evidence(self.snapshot.snapshot_id,final_evidence(self.snapshot,
+            current_template_id=self.snapshot.templates[0].template_id,summary=summary(),engine_stopped=True))
+        return QueueInterruptionService(self.store,self.activation)
+
+    def test_list_preview_cancel_never_changes_master_active_or_original_inputs(self):
+        service=self.service()
+        before=self.active.read_bytes();original=self.snapshot.fingerprint
+        rows=service.list_saved();self.assertEqual(rows[0].snapshot_id,self.snapshot.snapshot_id)
+        view=service.preview_saved(rows[0].snapshot_id,self.master)
+        self.assertEqual(view.snapshot.snapshot_id,self.snapshot.snapshot_id)
+        self.assertEqual(self.snapshot.fingerprint,original);self.assertEqual(self.active.read_bytes(),before)
+        self.assertEqual(view.plan.templates[0].configuration()["cookie"],"SYNTHETIC_COOKIE_OLD")
+        self.assertFalse(view.plan.templates[0].run_options()["shutdown_after"])
+
+    def test_changed_master_requires_new_preview_and_explicit_pending_choice(self):
+        from douk_manager.core.interrupted_queue import InterruptedQueueError
+        service=self.service();old=service.preview_saved(self.snapshot.snapshot_id,self.master)
+        self.master["accounts_urls"][0]["enable"]=False
+        with self.assertRaises(InterruptedQueueError): service.confirm_saved(old,self.master,accepted_pending=True)
+        fresh=service.preview_saved(self.snapshot.snapshot_id,self.master)
+        with self.assertRaisesRegex(InterruptedQueueError,"PENDING"):
+            service.confirm_saved(fresh,self.master,accepted_pending=False)
+        confirmed=service.confirm_saved(fresh,self.master,accepted_pending=True)
+        self.assertEqual(confirmed.plan.snapshot_id,self.snapshot.snapshot_id)
+        self.assertTrue(confirmed.accepted_pending)
+
+    def test_manual_review_is_versioned_bound_and_does_not_turn_post_uncertain_into_completed(self):
+        from douk_manager.core.interrupted_queue import RuntimeEvent,InterruptedQueueError
+        service=self.service();tid=self.snapshot.templates[0].template_id
+        self.store.append_event(self.snapshot.snapshot_id,RuntimeEvent("POST_STATUS",self.snapshot.source_run_id,"RUNNING",None,"queue","index"),expected_revision=0)
+        view=service.preview_saved(self.snapshot.snapshot_id,self.master)
+        self.assertIn("UNCERTAIN",[s for key,s in view.post_states])
+        service.mark_reviewed(self.snapshot.snapshot_id,self.snapshot.source_run_id,tid,expected_revision=view.revision)
+        with self.assertRaisesRegex(InterruptedQueueError,"STALE_REVISION"):
+            service.mark_reviewed(self.snapshot.snapshot_id,self.snapshot.source_run_id,tid,expected_revision=view.revision)
+        self.assertEqual(self.store.post_states(self.snapshot.snapshot_id)[("queue",None,"index")],"UNCERTAIN")
+        with self.assertRaisesRegex(InterruptedQueueError,"REVIEW_TARGET_CHANGED"):
+            service.mark_reviewed(self.snapshot.snapshot_id,uid(998),tid,expected_revision=2)
+
+    def test_current_parameter_source_is_rechecked_and_custom_does_not_mutate_global(self):
+        service=self.service();owner=object.__new__(ManagerController)
+        owner.interrupted_queue=service;owner.config=NS(batch_accounts=7,rest_seconds=5)
+        owner.tasks=NS(load_master=lambda:self.master);owner._require_runtime_diagnostic=Mock();owner.require_operational_ready=Mock()
+        current=owner.preview_saved_queue(self.snapshot.snapshot_id,"current")
+        self.assertEqual(current.plan.templates[0].run_options()["rest_seconds"],5)
+        owner.config.rest_seconds=6
+        with self.assertRaisesRegex(ControllerError,"CURRENT_PARAMETERS_CHANGED"):
+            owner.confirm_saved_queue(current)
+        custom=owner.preview_saved_queue(self.snapshot.snapshot_id,"custom",{self.snapshot.templates[0].template_id:{"rest_seconds":1}})
+        self.assertEqual(custom.plan.templates[0].run_options()["rest_seconds"],1)
+        self.assertEqual(owner.config.rest_seconds,6)
+        self.assertEqual(owner.preview_saved_queue(self.snapshot.snapshot_id).plan.templates[0].run_options()["rest_seconds"],30)
+
+    def test_running_history_remains_readable_but_cannot_be_resumed_again(self):
+        from douk_manager.core.interrupted_queue import RuntimeEvent,InterruptedQueueError
+        service=self.service();view=service.preview_saved(self.snapshot.snapshot_id,self.master)
+        confirmed=service.confirm_saved(view,self.master,accepted_pending=False)
+        service.prepare(confirmed,lambda:self.master)
+        self.store.append_event(self.snapshot.snapshot_id,RuntimeEvent("RUN_STATUS",confirmed.resume_run_id,"RUNNING"),expected_revision=self.store.revision(self.snapshot.snapshot_id))
+        history=service.preview_saved(self.snapshot.snapshot_id,self.master)
+        self.assertEqual(history.state,"HISTORICAL")
+        self.assertEqual(history.history[0]["run_id"],confirmed.resume_run_id)
+        with self.assertRaisesRegex(InterruptedQueueError,"SUPERSEDED"):
+            service.confirm_saved(history,self.master,accepted_pending=False)
+
+    def test_foreign_template_override_is_rejected_without_rebinding(self):
+        owner=object.__new__(ManagerController);owner.interrupted_queue=self.service()
+        owner._require_runtime_diagnostic=Mock();owner.config=NS(batch_accounts=7,rest_seconds=5)
+        with self.assertRaisesRegex(ControllerError,"INVALID_PARAMETER_TEMPLATE"):
+            owner.preview_saved_queue(self.snapshot.snapshot_id,"custom",{uid(999):{"rest_seconds":1}})

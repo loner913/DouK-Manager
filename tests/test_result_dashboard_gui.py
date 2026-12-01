@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QEventLoop, QTimer
+from PySide6.QtCore import QEventLoop, QTimer, Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -197,6 +197,10 @@ class ResultDashboardGuiTests(unittest.TestCase):
                 )
                 self.assertEqual(window.dashboard_account_table.model().rowCount(), 4)
                 self.assertEqual(window.dashboard_distribution.item(0, 2).text(), "33.3%")
+                for row in range(window.dashboard_distribution.rowCount()):
+                    for column in range(window.dashboard_distribution.columnCount()):
+                        self.assertEqual(window.dashboard_distribution.item(row, column).textAlignment(),
+                                         Qt.AlignmentFlag.AlignCenter)
 
                 window.refresh_result_dashboard(force_refresh=True)
                 self._run_until(lambda: not window.coordinator.has_active_tasks())
@@ -266,6 +270,9 @@ class ResultDashboardGuiTests(unittest.TestCase):
                 self.assertEqual(window.result_table.rowCount(), 1)
                 self.assertEqual(window.result_table.item(0, 1).text(), "A999")
                 self.assertEqual(window.result_table.item(0, 4).text(), "newer.json")
+                for column in range(window.result_table.columnCount()):
+                    self.assertEqual(window.result_table.item(0, column).textAlignment(),
+                                     Qt.AlignmentFlag.AlignCenter)
                 self.assertIn("显示 1 条账号结果", window.result_note.text())
             finally:
                 self._dispose(window, home_patch)
@@ -292,6 +299,9 @@ class ResultDashboardGuiTests(unittest.TestCase):
 
                 model = window.dashboard_account_table.model()
                 self.assertEqual(model.rowCount(), 5)
+                for column in range(model.columnCount()):
+                    self.assertEqual(model.index(0, column).data(Qt.ItemDataRole.TextAlignmentRole),
+                                     Qt.AlignmentFlag.AlignCenter)
                 self.assertEqual(
                     window.dashboard_account_summary.text(),
                     "显示 5 / 1500；需关注 5；无法归类 未知",

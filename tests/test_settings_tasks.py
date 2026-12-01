@@ -312,3 +312,16 @@ class SettingsTaskTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class C2TemplateMaterializationTests(unittest.TestCase):
+    def test_preview_is_readonly_and_matches_ordinary_activation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = make_test_paths(Path(directory), 8)
+            service = SettingsTaskService(paths, BackupService(paths))
+            task = service.create_task("A1,A3", task_name="C2-original")
+            before = {p: p.read_bytes() for p in (paths.master_settings, paths.active_settings, paths.database, task.task_path)}
+            preview = service.preview_existing_task(task.task_path)
+            self.assertEqual({p: p.read_bytes() for p in before}, before)
+            service.activate_existing_task(task.task_path)
+            self.assertEqual(read_json(paths.active_settings), preview)
+            self.assertEqual(paths.master_settings.read_bytes(), before[paths.master_settings])

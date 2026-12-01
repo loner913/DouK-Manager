@@ -8,6 +8,7 @@ changes for the V0.1.7 Fluent shell.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable
 
 from PySide6.QtCore import Qt, QTimer
@@ -15,6 +16,7 @@ from PySide6.QtWidgets import (
     QBoxLayout,
     QFrame,
     QGridLayout,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLayout,
@@ -27,10 +29,17 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from .account_audit_page import reflow_audit_page
+from .collector_page import reflow_collector_page
+from .download_results_page import reflow_download_results
+from .settings_engine_page import add_engine_maintenance_folds, mount_settings_notice
 
 
 class FeatureReflowError(RuntimeError):
     """Raised when a known V0.1.6 page no longer has the expected top-level shape."""
+
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _content_widget(page: QWidget) -> QWidget:
@@ -123,6 +132,7 @@ def _card(
     *,
     note: str = "",
     match_row_height: bool = False,
+    compact: bool = False,
 ) -> QFrame:
     frame = QFrame(parent)
     frame.setProperty("legacySectionCard", True)
@@ -133,8 +143,8 @@ def _card(
             QSizePolicy.Policy.Expanding,
         )
     layout = QVBoxLayout(frame)
-    layout.setContentsMargins(18, 16, 18, 18)
-    layout.setSpacing(12)
+    layout.setContentsMargins(18, 12 if compact else 16, 18, 12 if compact else 18)
+    layout.setSpacing(8 if compact else 12)
 
     if title:
         title_label = QLabel(title, frame)
@@ -170,8 +180,8 @@ def _require(items: list[QLayoutItem], minimum: int, title: str) -> None:
 
 
 def _reflow_task(page: QWidget, root: QLayout, items: list[QLayoutItem]) -> None:
-    _require(items, 4, "账号任务")
-    intro, form, actions, output, *tail = items
+    _require(items, 5, "账号任务")
+    intro, form, actions, master, output, *tail = items
     output.widget().setProperty("legacyFillAvailable", True)
     root.setAlignment(Qt.AlignmentFlag(0))
     _mark_banner(intro)
@@ -179,89 +189,26 @@ def _reflow_task(page: QWidget, root: QLayout, items: list[QLayoutItem]) -> None
 
     content = _content_widget(page)
     _add_item(root, intro)
-    root.addWidget(_card(content, "任务配置", (form,)))
+    root.addWidget(_card(content, "任务配置", (form,), compact=True))
     root.addWidget(
         _card(
             content,
             "任务操作",
             (actions,),
+            compact=True,
         )
     )
-    root.addWidget(_card(content, "预览与执行结果", (output,)), 1)
+    root.addWidget(_card(content, "主档 earliest", (master,), compact=True))
+    output_card = _card(content, "预览与执行结果", (output,), compact=True)
+    # Retain this page's declared output floor when shared polish resets the editor minimum.
+    output_card.setMinimumHeight(output_card.minimumSizeHint().height())
+    root.addWidget(output_card, 1)
     _restore(root, tail)
 
 
 def _reflow_audit(page: QWidget, root: QLayout, items: list[QLayoutItem]) -> None:
     _require(items, 11, "账号审计")
-    controls, notice, summary, progress, warnings, filters, table, details, decisions, actions, output, *tail = items
-    _mark_banner(notice, "warning")
-    _prepare_table(table, minimum_height=440)
-    _prepare_output(output, placeholder="审计执行与应用结果会显示在这里。", minimum_height=120)
-
-    status_labels = tuple(
-        item.widget() for item in (progress, warnings)
-        if isinstance(item.widget(), QLabel)
-    )
-
-    def sync_status_visibility() -> None:
-        for label in status_labels:
-            label.setVisible(bool(label.text().strip()))
-        cards = (top.itemAt(0).widget(), top.itemAt(1).widget())
-        height = max(card.layout().sizeHint().height() for card in cards)
-        for card in cards:
-            card.setFixedHeight(height)
-            card.layout().setAlignment(Qt.AlignmentFlag.AlignTop)
-
-    # Legacy callbacks update these labels directly; preserve those instances.
-    status_timer = QTimer(page)
-    status_timer.setInterval(150)
-    status_timer.timeout.connect(sync_status_visibility)
-    status_timer.start()
-
-    content = _content_widget(page)
-    top = QHBoxLayout()
-    top.setSpacing(14)
-    top.addWidget(
-        _card(content, "审计参数", (controls,)),
-        5,
-    )
-    top.addWidget(
-        _card(
-            content,
-            "审计状态",
-            (notice, summary, progress, warnings),
-        ),
-        7,
-    )
-    root.addLayout(top)
-    sync_status_visibility()
-    root.addWidget(_card(content, "筛选与查找", (filters,)))
-    root.addWidget(_card(content, "账号审计结果", (table,)), 1)
-
-    bottom = QHBoxLayout()
-    bottom.setSpacing(14)
-    detail_card = _card(
-        content,
-        "选中账号详情",
-        (details,),
-        match_row_height=True,
-    )
-    detail_card.setObjectName("modernAuditDetailsCard")
-    bottom.addWidget(detail_card, 4)
-    decision_card = _card(
-        content,
-        "决定与应用",
-        (decisions, actions, output),
-        note="确认预览后应用决定。",
-        match_row_height=True,
-    )
-    decision_card.setObjectName("modernAuditDecisionCard")
-    bottom.addWidget(
-        decision_card,
-        6,
-    )
-    root.addLayout(bottom)
-    _restore(root, tail)
+    reflow_audit_page(page, root, items)
 
 
 def _reflow_batch(page: QWidget, root: QLayout, items: list[QLayoutItem]) -> None:
@@ -280,6 +227,13 @@ def _reflow_batch(page: QWidget, root: QLayout, items: list[QLayoutItem]) -> Non
 
 def _reflow_queue(page: QWidget, root: QLayout, items: list[QLayoutItem]) -> None:
     _require(items, 5, "下载队列")
+    if hasattr(page, "_queue_owner"):
+        from .queue_page import arrange_queue_page
+
+        _mark_banner(items[0])
+        _add_item(root, items[0])
+        arrange_queue_page(page, root, items)
+        return
     intro, task_area, options, actions, output, *tail = items
     _mark_banner(intro)
     _prepare_output(output, placeholder="队列运行、下载结果汇总和后续动作信息会显示在这里。", minimum_height=220)
@@ -304,48 +258,23 @@ def _reflow_queue(page: QWidget, root: QLayout, items: list[QLayoutItem]) -> Non
 
 def _reflow_collector(page: QWidget, root: QLayout, items: list[QLayoutItem]) -> None:
     _require(items, 4, "账号采集")
-    intro, paths, actions, output, *tail = items
-    output.widget().setProperty("legacyFillAvailable", True)
-    root.setAlignment(Qt.AlignmentFlag(0))
-    _mark_banner(intro)
-    if isinstance(paths.widget(), QLabel):
-        paths.widget().setProperty("legacyPathSummary", True)
-        paths.widget().setWordWrap(True)
-    _prepare_output(output, placeholder="采集服务启动、迁移与导出结果会显示在这里。", minimum_height=420)
-    content = _content_widget(page)
-    root.addWidget(
-        _card(
-            content,
-            "采集服务与正式路径",
-            (intro, paths, actions),
-        ),
-    )
-    root.addWidget(_card(content, "服务输出", (output,)), 1)
-    _restore(root, tail)
+    reflow_collector_page(page, root, items)
 
 
 def _reflow_watchlist(page: QWidget, root: QLayout, items: list[QLayoutItem]) -> None:
     _require(items, 6, "观察名单")
-    intro, filters, reminders, table, actions, output, *tail = items
+    from .watchlist_page import reflow_watchlist_page
+
     root.setAlignment(Qt.AlignmentFlag(0))
-    _mark_banner(intro)
-    _prepare_table(table, minimum_height=420)
-    _prepare_output(
-        output,
-        placeholder="观察名单刷新、复查、转正预览与写入结果会显示在这里。",
-        minimum_height=180,
-    )
-    content = _content_widget(page)
-    _add_item(root, intro)
-    root.addWidget(_card(content, "筛选与刷新", (filters, reminders)))
-    root.addWidget(_card(content, "观察记录", (table,)), 1)
-    root.addWidget(_card(content, "选中记录操作", (actions,)))
-    root.addWidget(_card(content, "操作结果", (output,)))
-    _restore(root, tail)
+    reflow_watchlist_page(page, root, items)
 
 
 def _reflow_post(page: QWidget, root: QLayout, items: list[QLayoutItem]) -> None:
     _require(items, 3, "截图与索引")
+    if hasattr(page, "_post_owner"):
+        from .post_page import reflow_post_page
+        reflow_post_page(page, root, items)
+        return
     paths, actions, output, *tail = items
     output.widget().setProperty("legacyFillAvailable", True)
     root.setAlignment(Qt.AlignmentFlag(0))
@@ -358,17 +287,7 @@ def _reflow_post(page: QWidget, root: QLayout, items: list[QLayoutItem]) -> None
 
 def _reflow_results(page: QWidget, root: QLayout, items: list[QLayoutItem]) -> None:
     _require(items, 5, "下载结果")
-    intro, filters, table, note, refreshed, *tail = items
-    _mark_banner(intro)
-    _prepare_table(table, minimum_height=520)
-    content = _content_widget(page)
-    _add_item(root, intro)
-    root.addWidget(_card(content, "筛选条件", (filters,)))
-    root.addWidget(_card(content, "账号结果", (table,)), 1)
-    status = _card(content, "结果状态", (note, refreshed))
-    status.setProperty("legacyCompactCard", True)
-    root.addWidget(status)
-    _restore(root, tail)
+    reflow_download_results(page, root, items)
 
 
 def _reflow_settings(page: QWidget, root: QLayout, items: list[QLayoutItem]) -> None:
@@ -394,9 +313,8 @@ def _reflow_settings(page: QWidget, root: QLayout, items: list[QLayoutItem]) -> 
         (0, 0, "正式路径", (paths,)),
         (0, 1, "任务默认值", (defaults, note)),
         (1, 0, "观察数据恢复", (startup,)),
-        (1, 1, "下载引擎更新", (update,)),
     ):
-        card = _card(content, title, contents, match_row_height=True)
+        card = _card(content, title, contents, match_row_height=True, compact=True)
         card.layout().setAlignment(Qt.AlignmentFlag.AlignTop)
         for item in contents:
             widget = item.widget()
@@ -423,6 +341,7 @@ def _reflow_settings(page: QWidget, root: QLayout, items: list[QLayoutItem]) -> 
         "保存与重新验证",
         (),
         note="保存后重新检查路径与运行环境。",
+        compact=True,
     )
     # Keep the description and actions on one compact row.
     description = QWidget(action_card)
@@ -440,8 +359,10 @@ def _reflow_settings(page: QWidget, root: QLayout, items: list[QLayoutItem]) -> 
     old_layout.addWidget(action_holder)
     root.addWidget(action_card)
 
-    root.addWidget(_card(content, "历史引擎回退", (rollback,)))
-    root.addWidget(_card(content, "操作结果", (output,)))
+    add_engine_maintenance_folds(content, root, update, rollback)
+    result_card = _card(content, "操作结果", (output,), compact=True)
+    mount_settings_notice(result_card, output.widget())
+    root.addWidget(result_card)
     _restore(root, tail)
 
 
@@ -462,16 +383,37 @@ def _layout_item(layout: QLayout) -> QLayoutItem:
     return item
 
 
+def _flatten_dashboard_group(group: QWidget, *, keep_heading: bool) -> None:
+    if not isinstance(group, QGroupBox):
+        return
+    title = group.title()
+    group.setTitle("")
+    group.setProperty("compactSettingsGroup", True)
+    inner = group.layout()
+    inner.setContentsMargins(0, 0, 0, 0)
+    inner.setSpacing(8)
+    inner.setAlignment(Qt.AlignmentFlag.AlignTop)
+    if keep_heading and title:
+        heading = QLabel(title, group)
+        heading.setObjectName("dashboardDetailHeading")
+        inner.insertWidget(0, heading)
+
+
 def _reflow_dashboard(page: QWidget, root: QLayout, items: list[QLayoutItem]) -> None:
     _require(items, 7, "结果看板")
     controls, message, current, metrics, details, accounts, log_stats, *tail = items
     content = _content_widget(page)
-    root.addWidget(_card(content, "任务与日志来源", (controls, message, current)))
-    root.addWidget(_card(content, "任务概览", (metrics,)))
-    root.addWidget(_card(content, "状态与完整性", (details,)))
-    root.addWidget(_card(content, "账号关注与定位", (accounts,)), 1)
-    root.addWidget(_card(content, "运行日志统计", (log_stats,)))
+    for index in range(details.layout().count()):
+        _flatten_dashboard_group(details.layout().itemAt(index).widget(), keep_heading=True)
+    _flatten_dashboard_group(accounts.widget(), keep_heading=False)
+    _flatten_dashboard_group(log_stats.widget(), keep_heading=False)
+    root.addWidget(_card(content, "任务与日志来源", (controls, message, current), compact=True))
+    root.addWidget(_card(content, "任务概览", (metrics,), compact=True))
+    root.addWidget(_card(content, "状态与完整性", (details,), compact=True))
+    root.addWidget(_card(content, "账号关注与定位", (accounts,), compact=True))
+    root.addWidget(_card(content, "运行日志统计", (log_stats,), compact=True))
     _restore(root, tail)
+    root.addStretch(1)
 
 
 def _generic_reflow(page: QWidget, root: QLayout, items: list[QLayoutItem]) -> None:
@@ -486,20 +428,20 @@ def _generic_reflow(page: QWidget, root: QLayout, items: list[QLayoutItem]) -> N
 
 
 _REFLOWERS = {
-    "账号任务": _reflow_task,
-    "账号审计": _reflow_audit,
-    "批次生成": _reflow_batch,
-    "下载队列": _reflow_queue,
-    "账号采集": _reflow_collector,
-    "观察名单": _reflow_watchlist,
-    "截图与索引": _reflow_post,
-    "下载结果": _reflow_results,
-    "结果看板": _reflow_dashboard,
-    "设置": _reflow_settings,
+    "account-task": _reflow_task,
+    "account-audit": _reflow_audit,
+    "batch-generation": _reflow_batch,
+    "download-queue": _reflow_queue,
+    "account-collector": _reflow_collector,
+    "watchlist": _reflow_watchlist,
+    "screenshot-index": _reflow_post,
+    "download-results": _reflow_results,
+    "result-dashboard": _reflow_dashboard,
+    "settings": _reflow_settings,
 }
 
 
-def reflow_feature_page(page: QWidget, title: str) -> str:
+def reflow_feature_page(page: QWidget, slug: str) -> str:
     """Apply one visual profile and return the profile name.
 
     Only top-level layout ownership changes.  The original controls themselves are
@@ -513,7 +455,15 @@ def reflow_feature_page(page: QWidget, title: str) -> str:
     if not items:
         return "empty"
 
-    reflower = _REFLOWERS.get(title, _generic_reflow)
+    reflower = _REFLOWERS.get(slug)
+    profile_name = slug
+    if reflower is None:
+        _LOGGER.warning(
+            "No dedicated feature reflow profile for page slug %r; using generic reflow",
+            slug,
+        )
+        reflower = _generic_reflow
+        profile_name = "generic"
     try:
         reflower(page, root, items)
     except Exception:
@@ -522,7 +472,7 @@ def reflow_feature_page(page: QWidget, title: str) -> str:
             root.takeAt(0)
         _restore(root, items)
         raise
-    return title
+    return profile_name
 
 
 __all__ = ["FeatureReflowError", "reflow_feature_page"]

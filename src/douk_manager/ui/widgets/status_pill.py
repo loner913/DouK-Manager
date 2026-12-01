@@ -42,6 +42,7 @@ class StatusPill(QFrame):
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._label_text = label
         self._compact = False
+        self._status_signature: tuple[str, StatusKind] | None = None
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(
@@ -80,21 +81,15 @@ class StatusPill(QFrame):
         self.style().polish(self)
 
     def set_status(self, *, value: str, kind: StatusKind) -> None:
+        signature = (value, kind)
+        if self._status_signature == signature:
+            return
+        self._status_signature = signature
         self.value.setText(value)
         self.setToolTip(f"{self._label_text}：{value}")
         self.setProperty("statusKind", kind.value)
         self.dot.setProperty("statusKind", kind.value)
         self.value.setProperty("statusKind", kind.value)
-        colours = {
-            StatusKind.SUCCESS: "#19A86B",
-            StatusKind.INFO: "#168BC2",
-            StatusKind.WARNING: "#E89020",
-            StatusKind.DANGER: "#E04455",
-            StatusKind.NEUTRAL: "#71839B",
-        }
-        self.dot.setStyleSheet(
-            f"background-color: {colours[kind]}; border: none; border-radius: 4px;"
-        )
         self.style().unpolish(self)
         self.style().polish(self)
         self.dot.style().unpolish(self.dot)

@@ -66,11 +66,13 @@ class ReminderTests(unittest.TestCase):
     def test_collapsed_navigation_retains_badge(self):
         nav = NavigationSidebar((NavigationItem("watch", "观察名单"),))
         nav.set_badge("观察名单", 2, True)
-        self.assertEqual(nav._buttons["watch"].text(), "观察名单 (2)")
+        self.assertEqual(nav._buttons["watch"].text(), "观察名单")
+        self.assertEqual(nav._buttons["watch"].badge.text(), "2")
         nav.set_collapsed(True)
         self.assertEqual(nav._buttons["watch"].text(), "2")
         nav.set_collapsed(False)
-        self.assertEqual(nav._buttons["watch"].text(), "观察名单 (2)")
+        self.assertEqual(nav._buttons["watch"].text(), "观察名单")
+        self.assertEqual(nav._buttons["watch"].badge.text(), "2")
         nav.set_badge("观察名单", 0)
         self.assertEqual(nav._buttons["watch"].text(), "观察名单")
 
@@ -92,6 +94,13 @@ class ReminderTests(unittest.TestCase):
 
     def test_overview_navigation_filter_and_quiet_refresh_agree(self):
         with tempfile.TemporaryDirectory() as directory:
+            from douk_manager.config import AppConfig
+            from pathlib import Path
+            root = Path(directory)
+            (root / "Data").mkdir(parents=True, exist_ok=True)
+            AppConfig(engine_exe=str(root / "Engine" / "main.exe"), video_root=str(root / "Video"),
+                      index_root=str(root / "Index"), old_screenshot_dir=str(root / "Old"),
+                      collector_token="SYNTHETIC_ONLY").save(root / "Data" / "app_config.json")
             with patch.dict(os.environ, {"DOUK_MANAGER_HOME": directory}):
                 window = ModernMainWindow()
                 try:
@@ -117,7 +126,7 @@ class ReminderTests(unittest.TestCase):
                     self.assertEqual(window.watchlist_search_edit.text(), "1")
                     self.assertEqual(window._selected_watchlist_record()["w_id"], 1)
                     route = window._route_for_index(window.watchlist_tab_index)
-                    self.assertIn("1", window.modern_sidebar._buttons[route].text())
+                    self.assertEqual(window.modern_sidebar._buttons[route].badge.text(), "1")
                 finally:
                     window.watchlist_reminder_timer.stop()
                     window.poll_timer.stop()

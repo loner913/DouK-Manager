@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from douk_manager.operation import OperationContext, OperationProgress
 
 from douk_manager.config import ManagedPaths
 from douk_manager.core.backup import BackupService
@@ -97,6 +100,52 @@ class SmartSelectionPreview:
         )
 
 
+@dataclass(frozen=True)
+class MasterEarliestPreview:
+    expression: str
+    requested_numbers: tuple[int, ...]
+    changed_numbers: tuple[int, ...]
+    unchanged_numbers: tuple[int, ...]
+    enabled_numbers: tuple[int, ...]
+    disabled_numbers: tuple[int, ...]
+    valid_url_numbers: tuple[int, ...]
+    blank_url_numbers: tuple[int, ...]
+    before_values: tuple[tuple[Any, int], ...]
+    after_value: Any
+    master_total: int
+    master_content_hash: str
+    change: bool
+
+
+@dataclass(frozen=True)
+class MasterEarliestResult:
+    preview: MasterEarliestPreview
+    backup_path: Path | None
+    master_sha256_before: str
+    master_sha256_after: str
+
+
+def _json_value(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _verify_earliest_document(before, expected, actual, changed_numbers) -> None:
+    if _json_value(actual) != _json_value(expected):
+        raise SettingsTaskError("主档复读校验失败：写入结果与预览目标不一致。")
+    old_accounts = before['accounts_urls']
+    new_accounts = actual['accounts_urls']
+    if len(old_accounts) != len(new_accounts):
+        raise SettingsTaskError("主档安全检查失败：账号数组长度变化。")
+    changed = set(changed_numbers)
+    for number, (old, new) in enumerate(zip(old_accounts, new_accounts), 1):
+        old_other = {key: value for key, value in old.items() if key != 'earliest'}
+        new_other = {key: value for key, value in new.items() if key != 'earliest'}
+        if _json_value(old_other) != _json_value(new_other):
+            raise SettingsTaskError(f"主档安全检查失败：A{number}的enable/url或其他字段变化。")
+        if number not in changed and _json_value(old) != _json_value(new):
+            raise SettingsTaskError(f"主档安全检查失败：A{number}不在变更范围。")
+
+
 class SettingsTaskService:
     def __init__(self, paths: ManagedPaths, backup: BackupService) -> None:
         self.paths = paths
@@ -106,6 +155,105 @@ class SettingsTaskService:
         document = read_json(self.paths.master_settings)
         self._accounts(document, "settings_master.json")
         return document
+
+    def _read_master_earliest(self) -> tuple[dict[str, Any], str]:
+        try:
+            raw = self.paths.master_settings.read_bytes()
+            document = json.loads(raw.decode('utf-8-sig'))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise SettingsTaskError(f"无法读取主档：{exc}") from exc
+        if not isinstance(document, dict):
+            raise SettingsTaskError("settings_master.json顶层必须是对象。")
+        self._accounts(document, 'settings_master.json')
+        return document, hashlib.sha256(raw).hexdigest().upper()
+
+    def master_account_count(self) -> int:
+        document, _digest = self._read_master_earliest()
+        return len(document['accounts_urls'])
+
+    def _master_earliest_preview(self, document, digest, expression, rule) -> MasterEarliestPreview:
+        if not isinstance(rule, EarliestRule):
+            raise SettingsTaskError("earliest处理规则无效。")
+        accounts = self._accounts(document, 'settings_master.json')
+        selection = parse_selection(expression, len(accounts))
+        changed = tuple(number for number in selection.numbers if rule.change
+                        and _json_value(accounts[number - 1].get('earliest')) != _json_value(rule.value))
+        changed_set = set(changed)
+        before: dict[str, tuple[Any, int]] = {}
+        for number in changed:
+            value = accounts[number - 1].get('earliest')
+            key = _json_value(value)
+            old = before.get(key, (copy.deepcopy(value), 0))
+            before[key] = (old[0], old[1] + 1)
+        return MasterEarliestPreview(
+            expression=selection.normalized, requested_numbers=selection.numbers,
+            changed_numbers=changed,
+            unchanged_numbers=tuple(n for n in selection.numbers if n not in changed_set),
+            enabled_numbers=tuple(n for n in changed if bool(accounts[n - 1].get('enable', True))),
+            disabled_numbers=tuple(n for n in changed if not bool(accounts[n - 1].get('enable', True))),
+            valid_url_numbers=tuple(n for n in changed if str(accounts[n - 1].get('url', '')).strip()),
+            blank_url_numbers=tuple(n for n in changed if not str(accounts[n - 1].get('url', '')).strip()),
+            before_values=tuple(before.values()), after_value=copy.deepcopy(rule.value),
+            master_total=len(accounts), master_content_hash=digest, change=rule.change,
+        )
+
+    def preview_master_earliest(self, expression: str, rule: EarliestRule) -> MasterEarliestPreview:
+        document, digest = self._read_master_earliest()
+        return self._master_earliest_preview(document, digest, expression, rule)
+
+    def persist_master_earliest(
+        self, expression: str, rule: EarliestRule, *, expected_master_hash: str,
+        context: OperationContext | None = None,
+    ) -> MasterEarliestResult:
+        if context is not None:
+            context.raise_if_cancelled()
+        with critical_section(self.paths.lock_file):
+            if context is not None:
+                context.raise_if_cancelled()
+            document, digest = self._read_master_earliest()
+            if not expected_master_hash or digest != expected_master_hash.upper():
+                raise SettingsTaskError("主档在预览后已变化，请重新预览后再写入。")
+            preview = self._master_earliest_preview(document, digest, expression, rule)
+            if not preview.changed_numbers:
+                return MasterEarliestResult(preview, None, digest, digest)
+            expected = copy.deepcopy(document)
+            for number in preview.changed_numbers:
+                expected['accounts_urls'][number - 1]['earliest'] = copy.deepcopy(rule.value)
+            _verify_earliest_document(document, expected, expected, preview.changed_numbers)
+            if context is not None:
+                context.report_progress(OperationProgress('master_earliest_backup', '正在创建主档修改前备份'))
+            snapshot = self.backup.create_critical_snapshot(
+                'BeforeChange', {'operation': 'persist_master_earliest',
+                    'numbers': list(preview.changed_numbers), 'master_sha256_before': digest},
+                keep_latest=20, context=context,
+            )
+            snapshot_master = snapshot / 'Volume/settings_master.json'
+            if hashlib.sha256(snapshot_master.read_bytes()).hexdigest().upper() != digest:
+                raise SettingsTaskError(f"备份中的主档与预览不一致，未写入。备份：{snapshot}")
+            _current, current_hash = self._read_master_earliest()
+            if current_hash != digest:
+                raise SettingsTaskError(f"备份期间主档已变化，未写入，请重新预览。备份：{snapshot}")
+            if context is not None:
+                context.enter_critical_phase()
+                context.report_progress(OperationProgress('master_earliest_write', '正在写入并复读校验主档', critical_to_completion=True))
+            try:
+                write_json_atomic(self.paths.master_settings, expected)
+                verified, after_hash = self._read_master_earliest()
+                _verify_earliest_document(document, expected, verified, preview.changed_numbers)
+            except Exception as exc:
+                try:
+                    self.backup.restore_named_files(snapshot, ('settings_master.json',))
+                    restored, restored_hash = self._read_master_earliest()
+                    if restored_hash != digest or _json_value(restored) != _json_value(document):
+                        raise SettingsTaskError('恢复后的主档与写入前不一致。')
+                except Exception as recovery:
+                    raise SettingsTaskError(
+                        f"主档写入失败：{exc}；恢复失败：{recovery}。请保留现场，备份：{snapshot}"
+                    ) from recovery
+                raise SettingsTaskError(
+                    f"主档写入失败：{exc}；已恢复写入前内容。恢复SHA-256：{restored_hash}；备份：{snapshot}"
+                ) from exc
+            return MasterEarliestResult(preview, snapshot, digest, after_hash)
 
     @staticmethod
     def _accounts(document: dict[str, Any], name: str) -> list[dict[str, Any]]:
@@ -305,55 +453,63 @@ class SettingsTaskService:
                 path.unlink()
         return tuple(validated)
 
+    def preview_existing_task(self, task_path: Path) -> dict:
+        """Materialise the ordinary activation input without a backup or write."""
+        return self.materialize_existing_task(read_json(task_path), self.load_master())[0]
+
+    def materialize_existing_task(self, stored_task: dict, latest_master: dict):
+        stored_accounts = self._accounts(stored_task, "任务模板")
+        latest_accounts = self._accounts(latest_master, "settings_master.json")
+
+        # A task file is a reusable selection/earliest template, not another
+        # account master.  Always rebuild it on top of the latest official
+        # master so renamed marks, corrected URLs and newly collected accounts
+        # cannot be reverted by an old task JSON.
+        task = copy.deepcopy(latest_master)
+        active_accounts = self._accounts(task, "待激活 settings.json")
+        vetoed_numbers: list[int] = []
+        template_enabled_numbers: list[int] = []
+        for position, active_account in enumerate(active_accounts):
+            if position >= len(stored_accounts):
+                active_account["enable"] = False
+                continue
+            stored_account = stored_accounts[position]
+            template_enabled = bool(stored_account.get("enable", True))
+            master_enabled = bool(latest_accounts[position].get("enable", True))
+            if template_enabled:
+                template_enabled_numbers.append(position + 1)
+            if template_enabled and not master_enabled:
+                vetoed_numbers.append(position + 1)
+            active_account["enable"] = master_enabled and template_enabled
+            if "earliest" in stored_account:
+                active_account["earliest"] = copy.deepcopy(
+                    stored_account["earliest"]
+                )
+
+        task["run_command"] = "5 1 1 Q"
+        enabled = sum(bool(account.get("enable", True)) for account in active_accounts)
+        if enabled < 1:
+            if template_enabled_numbers and len(vetoed_numbers) == len(
+                template_enabled_numbers
+            ):
+                raise SettingsTaskError("模板内账号均被主档永久停用。")
+            raise SettingsTaskError("任务没有启用任何账号。")
+        return task, tuple(vetoed_numbers), len(stored_accounts), len(latest_accounts)
+
     def activate_existing_task(self, task_path: Path) -> ActivatedTask:
         with critical_section(self.paths.lock_file):
-            stored_task = read_json(task_path)
-            stored_accounts = self._accounts(stored_task, task_path.name)
-            latest_master = self.load_master()
-            latest_accounts = self._accounts(latest_master, "settings_master.json")
-
-            # A task file is a reusable selection/earliest template, not another
-            # account master.  Always rebuild it on top of the latest official
-            # master so renamed marks, corrected URLs and newly collected accounts
-            # cannot be reverted by an old task JSON.
-            task = copy.deepcopy(latest_master)
-            active_accounts = self._accounts(task, "待激活 settings.json")
-            vetoed_numbers: list[int] = []
-            template_enabled_numbers: list[int] = []
-            for position, active_account in enumerate(active_accounts):
-                if position >= len(stored_accounts):
-                    active_account["enable"] = False
-                    continue
-                stored_account = stored_accounts[position]
-                template_enabled = bool(stored_account.get("enable", True))
-                master_enabled = bool(latest_accounts[position].get("enable", True))
-                if template_enabled:
-                    template_enabled_numbers.append(position + 1)
-                if template_enabled and not master_enabled:
-                    vetoed_numbers.append(position + 1)
-                active_account["enable"] = master_enabled and template_enabled
-                if "earliest" in stored_account:
-                    active_account["earliest"] = copy.deepcopy(
-                        stored_account["earliest"]
-                    )
-
-            task["run_command"] = "5 1 1 Q"
-            enabled = sum(bool(account.get("enable", True)) for account in active_accounts)
-            if enabled < 1:
-                if template_enabled_numbers and len(vetoed_numbers) == len(
-                    template_enabled_numbers
-                ):
-                    raise SettingsTaskError("模板内账号均被主档永久停用。")
-                raise SettingsTaskError("任务没有启用任何账号。")
+            task, vetoed_numbers, stored_count, master_count = self.materialize_existing_task(
+                read_json(task_path), self.load_master()
+            )
             snapshot = self.backup.create_critical_snapshot(
                 "BeforeChange",
                 {
                     "operation": "activate_task",
                     "task": str(task_path),
-                    "stored_accounts": len(stored_accounts),
-                    "latest_master_accounts": len(latest_accounts),
+                    "stored_accounts": stored_count,
+                    "latest_master_accounts": master_count,
                     "account_identity_source": "latest_settings_master",
-                    "vetoed_numbers": vetoed_numbers,
+                    "vetoed_numbers": list(vetoed_numbers),
                 },
                 keep_latest=20,
             )

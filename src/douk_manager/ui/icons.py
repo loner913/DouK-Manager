@@ -78,6 +78,9 @@ def _pixmap(name: str, color: str, size: int) -> QPixmap:
         painter.drawArc(QRectF(5.2, 10.5, 13.6, 10), 15 * 16, 150 * 16)
         painter.drawArc(QRectF(2.6, 7.5, 7.2, 7.2), 45 * 16, 105 * 16)
         painter.drawArc(QRectF(14.2, 7.5, 7.2, 7.2), 30 * 16, 105 * 16)
+    elif name == "watchlist":
+        painter.drawEllipse(QRectF(4, 4, 16, 16))
+        painter.drawEllipse(QRectF(10, 10, 4, 4))
     elif name == "image":
         painter.drawRoundedRect(QRectF(3.5, 5, 17, 14), 2.2, 2.2)
         painter.drawEllipse(QRectF(7, 8, 2.8, 2.8))
@@ -135,6 +138,18 @@ def _pixmap(name: str, color: str, size: int) -> QPixmap:
         painter.drawEllipse(QRectF(4, 4, 16, 16))
         line(12, 7.2, 12, 12)
         line(12, 12, 15.5, 14)
+    elif name == "refresh":
+        painter.drawArc(QRectF(4.5, 4.5, 15, 15), 35 * 16, 295 * 16)
+        line(17.9, 5.4, 19.2, 9.2)
+        line(19.2, 9.2, 15.5, 8.4)
+    elif name == "info":
+        painter.drawEllipse(QRectF(4, 4, 16, 16))
+        painter.drawPoint(QPointF(12, 8.5))
+        line(12, 11.2, 12, 16)
+    elif name == "status-dot":
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(color))
+        painter.drawEllipse(QRectF(7, 7, 10, 10))
     else:
         painter.drawEllipse(QRectF(8.5, 8.5, 7, 7))
 
