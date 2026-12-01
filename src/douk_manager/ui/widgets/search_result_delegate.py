@@ -178,8 +178,13 @@ class SearchResultDelegate(QStyledItemDelegate):
             painter.setClipRect(option.rect)
             painter.translate(option.rect.x() + self._px(12), option.rect.y() + self._px(8))
             is_header = index.data(int(Qt.ItemDataRole.UserRole) + 1) == "header"
-            bottom_inset = self._px(8) if is_header else self._px(12)
-            doc.drawContents(painter, QRectF(0, 0, option.rect.width() - self._px(24), option.rect.height() - bottom_inset))
+            if is_header:
+                # Glyphs can extend left of their text origin into the row padding.
+                doc.drawContents(painter)
+            else:
+                doc.drawContents(painter, QRectF(
+                    0, 0, option.rect.width() - self._px(24), option.rect.height() - self._px(12),
+                ))
             painter.restore()
             return
         painter.save()

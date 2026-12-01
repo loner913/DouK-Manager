@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from PySide6.QtCore import QPoint, QRect, Qt
-from PySide6.QtGui import QColor, QIcon, QImage, QPainter
+from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QGraphicsDropShadowEffect, QPushButton, QStyle, QStyleOptionViewItem, QWidget
 
@@ -282,6 +282,51 @@ class SearchPalettePresentationTests(unittest.TestCase):
                                 if any(abs(a - b) > 1 for a, b in zip(rendered, reference)):
                                     missing.append((x, y))
                         self.assertEqual(missing, [], "actual delegate must paint the complete reference glyphs")
+
+    def test_group_heading_clips_to_the_row_and_preserves_left_overhang(self):
+        panel = self._panel()
+        panel.apply_palette(DARK_THEME)
+        panel.results.clear()
+        panel._add_section("页面 / 功能", (SearchMatch("page", "SYNTHETIC", "", "page"),))
+        self._settle()
+        delegate = panel.result_delegate
+        index = panel.results.model().index(0, 0)
+        option = QStyleOptionViewItem()
+        option.font = panel.results.font()
+        option.widget = panel.results
+        option.rect = QRect(6, 4, 400, 36)
+        document = delegate._plain_document(option, index, option.rect.width())
+        cursor = QTextCursor(document)
+        block_format = cursor.blockFormat()
+        block_format.setTextIndent(-24)
+        cursor.setBlockFormat(block_format)
+
+        expected = QImage(412, 44, QImage.Format.Format_ARGB32)
+        expected.fill(QColor(search_palette_colors(DARK_THEME).surface))
+        background = QStyleOptionViewItem(option)
+        delegate.initStyleOption(background, index)
+        background.text = ""
+        background.icon = QIcon()
+        painter = QPainter(expected)
+        panel.results.style().drawControl(QStyle.ControlElement.CE_ItemViewItem,
+                                          background, painter, panel.results)
+        painter.end()
+        leading = QRect(option.rect.x(), option.rect.y(), delegate._px(12), option.rect.height())
+        empty_padding = expected.copy(leading)
+        painter = QPainter(expected)
+        painter.setClipRect(option.rect)
+        painter.translate(option.rect.x() + delegate._px(12), option.rect.y() + delegate._px(8))
+        document.drawContents(painter)
+        painter.end()
+        self.assertNotEqual(expected.copy(leading), empty_padding)
+
+        actual = QImage(412, 44, QImage.Format.Format_ARGB32)
+        actual.fill(QColor(search_palette_colors(DARK_THEME).surface))
+        painter = QPainter(actual)
+        with patch.object(delegate, "_plain_document", return_value=document):
+            delegate.paint(painter, option, index)
+        painter.end()
+        self.assertEqual(actual, expected)
 
     def test_parent_move_and_resize_follow_without_rebuilding_or_query_changes(self):
         panel = self._panel(query="group")
