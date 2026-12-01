@@ -3075,10 +3075,7 @@ class RealGuiEvidenceEntryTests(unittest.TestCase):
     @staticmethod
     def _invoke(window: MainWindow, entry: str) -> None:
         if entry == "backup":
-            with patch(
-                "douk_manager.gui.QMessageBox.question",
-                return_value=QMessageBox.Yes,
-            ):
+            with patch.object(window, "_confirm_manual_backup_dialog", return_value=True):
                 window._manual_backup()
             return
         {

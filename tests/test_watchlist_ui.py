@@ -98,6 +98,9 @@ class WatchlistUiModelTests(unittest.TestCase):
             )
         )
         table = QTableView()
+        for column in range(model.columnCount()):
+            self.assertEqual(model.data(model.index(0, column), Qt.ItemDataRole.TextAlignmentRole),
+                             Qt.AlignmentFlag.AlignCenter)
         table.setModel(model)
 
         self.assertEqual(model.rowCount(), 1)

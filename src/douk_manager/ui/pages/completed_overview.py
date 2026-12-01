@@ -1,9 +1,11 @@
 """Log-backed overview using the accepted completed-task composition."""
 
+from ..theme.tokens import PageColors
+from ..widgets.buttons import declare_button_role
 from datetime import date
 
 from PySide6.QtCore import QTimer, Qt
-from PySide6.QtWidgets import QLabel, QPushButton, QStyle, QComboBox, QHBoxLayout, QVBoxLayout, QGridLayout, QWidget
+from PySide6.QtWidgets import QLabel, QPushButton, QComboBox, QHBoxLayout, QVBoxLayout, QWidget
 
 from douk_manager.background import TaskSpec, ClosePolicy, TaskState
 from douk_manager.core.download_summary import AccountStatus
@@ -11,6 +13,13 @@ from douk_manager.core.result_dashboard import DashboardTaskIndexEntry
 from douk_manager.startup import StartupState
 from .completed_data import read_completed
 from .overview_page import ModernOverviewPage, _STATUS_LABELS, _status_name
+from ..icons import vector_icon
+from ..widgets.centered_action import CenteredIconPushButton
+from ..widgets.overview_charts import composition_status_color
+from ..widgets.overview_details import attention_row
+from .overview_presentation import (
+    Composition, LegendEntry, METRIC_EXPLANATIONS, attention_status, composition,
+)
 
 
 class CompletedOverviewPage(ModernOverviewPage):
@@ -23,43 +32,25 @@ class CompletedOverviewPage(ModernOverviewPage):
         self._all_attention_rows = ()
         self._result_caption = "尚无可用任务结果"
         super().__init__(host, legacy_page, parent, completed_layout=True)
-        self.refresh_button = QPushButton(self.canvas)
+        self.refresh_button = declare_button_role(CenteredIconPushButton(self.canvas), 'secondary')
         self.refresh_button.setObjectName("modernOverviewFilter")
-        self.refresh_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_BrowserReload))
-        self.refresh_button.setFixedSize(36, 36)
+        self.refresh_button.setProperty("v11Outline", True)
+        self.refresh_button.setIcon(vector_icon("refresh", color=PageColors.COMPLETED_ACTION_ICON, size=16))
+        self.refresh_button.setText("刷新")
+        self.refresh_button.setFixedHeight(34)
+        self.refresh_button.setMinimumWidth(64)
         self.refresh_button.setToolTip("刷新上次任务结果")
         self.refresh_button.setAccessibleName("刷新上次任务结果")
         self.refresh_button.clicked.connect(self.request_real_dashboard_refresh)
-        self.layout.itemAt(0).layout().addWidget(self.refresh_button)
+        self.page_header.actions.layout().insertWidget(0, self.refresh_button)
         for card in (self.trend_card, self.composition_card):
             for button in card.findChildren(QPushButton, "modernOverviewFilter"):
                 button.hide()
         self.trend_note = self.trend_card.findChild(QLabel, "modernSectionNote")
         self.attention_note = self.attention_card.findChild(QLabel, "modernSectionNote")
-        self.donut_chart.setMinimumWidth(150)
-        self.composition_legend.setMinimumWidth(240)
-        self.composition_legend.setWordWrap(False)
-        self.composition_legend.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        self.composition_legend.setContentsMargins(0, 10, 0, 0)
-        # Let the legend start beside the heading while preserving the chart row.
-        composition_layout = self.composition_card.layout()
-        heading = composition_layout.takeAt(0).layout()
-        note = composition_layout.takeAt(0).widget()
-        chart_row = composition_layout.takeAt(0).layout()
-        chart_row.removeWidget(self.donut_chart)
-        chart_row.removeWidget(self.composition_legend)
-        composition_grid = QGridLayout()
-        composition_grid.setContentsMargins(0, 0, 0, 0)
-        composition_grid.setHorizontalSpacing(8)
-        composition_grid.setVerticalSpacing(composition_layout.spacing())
-        composition_grid.addLayout(heading, 0, 0)
-        composition_grid.addWidget(note, 1, 0)
-        composition_grid.addWidget(self.donut_chart, 2, 0)
-        composition_grid.addWidget(self.composition_legend, 0, 1, 3, 1)
-        composition_grid.setColumnStretch(0, 1)
-        composition_grid.setColumnStretch(1, 1)
-        composition_grid.setRowStretch(2, 1)
-        composition_layout.addLayout(composition_grid, 1)
+        self.composition_legend.statusRequested.connect(self._local_open_status)
+        for key, explanation in METRIC_EXPLANATIONS.items():
+            self.metrics[key].set_explanation(*explanation)
         # Keep the body expanding even when filtering removes every account row.
         card_layout = self.attention_card.layout()
         body_index = card_layout.indexOf(self.attention_rows)
@@ -78,6 +69,7 @@ class CompletedOverviewPage(ModernOverviewPage):
         self.attention_filter = QComboBox(self.attention_card)
         self.attention_filter.setObjectName("modernAttentionFilter")
         self.attention_filter.setProperty("modernControl", True)
+        self.attention_filter.setProperty("v11Outline", True)
         for label, key in (("全部异常", "all"), ("处理异常", "error"), ("处理中断", "interrupted"),
                            ("附加异常", "anomaly"), ("处理前异常", "pre_start_error")):
             self.attention_filter.addItem(label, key)
@@ -87,14 +79,15 @@ class CompletedOverviewPage(ModernOverviewPage):
         self.attention_page_label = QLabel(self.attention_card)
         self.attention_page_label.setObjectName("modernAttentionPager")
         controls.addWidget(self.attention_page_label)
-        self.attention_previous = QPushButton(self.attention_card)
-        self.attention_next = QPushButton(self.attention_card)
+        self.attention_previous = declare_button_role(QPushButton(self.attention_card), 'secondary')
+        self.attention_next = declare_button_role(QPushButton(self.attention_card), 'secondary')
         for button, tip, step in (
             (self.attention_previous, "上一页异常", -1),
             (self.attention_next, "下一页异常", 1),
         ):
             button.setObjectName("modernOverviewFilter")
             button.setProperty("attentionPager", True)
+            button.setProperty("v11Outline", True)
             button.setFixedSize(30, 30)
             button.setText("‹" if step < 0 else "›")
             button.setToolTip(tip)
@@ -178,6 +171,7 @@ class CompletedOverviewPage(ModernOverviewPage):
         self._completed = None
         self.title.setText("运行总览")
         self._refresh_snapshot(None)
+        self.metrics["not_started"].note_label.setText("当前观察名单")
         self._clear_rows()
         self._all_attention_rows = ()
         self._attention_page = 0
@@ -217,6 +211,7 @@ class CompletedOverviewPage(ModernOverviewPage):
             if value.isdigit():
                 self.metrics[key].value_label.setText(f"{int(value):,}")
             self.metrics[key].note_label.setText("上次已结束任务")
+        self.metrics["not_started"].note_label.setText("当前观察名单")
         ended = snapshot.ended_at.strftime("%Y-%m-%d %H:%M:%S")
         name = snapshot.task_template or "未命名任务"
         self._result_caption = f"上次任务：{name} ｜ 结束于 {ended}"
@@ -231,7 +226,14 @@ class CompletedOverviewPage(ModernOverviewPage):
         self.summary_fields["结束时间"].setText(ended)
         exit_text = "正常退出" if snapshot.exit_code == 0 else (
             "退出状态未知" if snapshot.exit_code is None else f"退出码 {snapshot.exit_code}")
-        self.summary_fields["执行结果"].setText(exit_text + " · " + self.metrics["complete"].value_label.text())
+        completeness = (
+            "完整"
+            if snapshot.complete is True
+            else "不完整"
+            if snapshot.complete is False
+            else "未知"
+        )
+        self.summary_fields["执行结果"].setText(exit_text + " · " + completeness)
         duration = snapshot.duration_seconds
         self.efficiency_fields["任务总用时"].setText(
             f"{duration // 3600}小时 {(duration % 3600) // 60}分钟 {duration % 60}秒"
@@ -239,27 +241,7 @@ class CompletedOverviewPage(ModernOverviewPage):
         self.efficiency_fields["实际开始"].setText(self._count(snapshot.started_count))
         self.efficiency_fields["有新作品下载"].setText(self._count(snapshot.count_for(AccountStatus.DOWNLOADED)))
         self.throughput_note.setText("按任务总用时计算，含等待和暂停" if duration and duration > 0 else "时长不足，无法计算平均效率")
-        counts = snapshot.main_status_counts
-        valid = all(v is not None for _, v in counts) and sum(v for _, v in counts) == snapshot.started_count
-        self.donut_chart.set_segments(tuple((_STATUS_LABELS[_status_name(s)], v) for s, v in counts) if valid else ())
-        self.composition_legend.setTextFormat(Qt.TextFormat.RichText)
-        self.composition_legend.setObjectName("modernWorkValue")
-        self.composition_legend.style().unpolish(self.composition_legend)
-        self.composition_legend.style().polish(self.composition_legend)
-        legend_rows = []
-        names = ("有新作品", "全部跳过", "无符合条件", "私密账号", "处理异常", "处理中断")
-        for index, ((status, value), name) in enumerate(zip(counts, names)):
-            color = self.donut_chart._COLOURS[index]
-            number = f"{value:,}" if value is not None else "未知"
-            ratio = f"{value / snapshot.started_count:.1%}" if valid and snapshot.started_count else "—"
-            legend_rows.append(f'<tr><td style="white-space:nowrap; padding-right:12px; padding-bottom:12px"><span style="color:{color}">■</span> {name}</td>'
-                               f'<td align="right" style="padding-right:12px; padding-bottom:12px">{number}</td>'
-                               f'<td align="right" style="padding-bottom:12px">{ratio}</td></tr>')
-        self.composition_legend.setText('<table width="100%" cellspacing="0" cellpadding="0" style="font-size:16px">'
-            '<tr><td style="padding-right:12px; padding-bottom:12px">状态</td>'
-            '<td align="right" style="padding-right:12px; padding-bottom:12px">账号数</td>'
-            '<td align="right" style="padding-bottom:12px">占比</td></tr>' + ''.join(legend_rows) + '</table>'
-            + ("" if valid else "<br>部分证据，占比不可确认"))
+        self._set_composition_presentation(snapshot)
         self._clear_rows()
         self._all_attention_rows = tuple(sorted((row for row in snapshot.account_rows
             if row.status in (AccountStatus.ERROR, AccountStatus.INTERRUPTED, "pre_start_error")
@@ -290,15 +272,9 @@ class CompletedOverviewPage(ModernOverviewPage):
         self._attention_page = max(0, min(self._attention_page, max(0, (len(rows)-1)//5)))
         start = self._attention_page * 5
         for row in rows[start:start+5]:
-            parts = []
-            if row.status in (AccountStatus.ERROR, AccountStatus.INTERRUPTED):
-                parts.append(_STATUS_LABELS[_status_name(row.status)])
-            elif row.status == "pre_start_error":
-                parts.append("进入处理前异常")
-            if row.completed_with_anomaly:
-                parts.append("完成后附加异常")
-            self._add_preview_attention_row(self.attention_rows, f"A{row.a_number}", " · ".join(parts), "",
-                "warning" if row.completed_with_anomaly and row.status not in (AccountStatus.ERROR, AccountStatus.INTERRUPTED) else "danger")
+            key, name, extra = attention_status(row)
+            self.attention_rows.addWidget(attention_row(self.attention_card, row.a_number,
+                name, composition_status_color(key), extra, self._local_warning_color()))
         self.attention_page_label.setText(f"{start+1}–{min(start+5,len(rows))} / {len(rows)}" if rows else "0 / 0")
         self.attention_previous.setEnabled(start > 0)
         self.attention_next.setEnabled(start+5 < len(rows))
@@ -309,13 +285,35 @@ class CompletedOverviewPage(ModernOverviewPage):
         elif not rows:
             self.attention_value.setText("当前类别没有异常记录" if self._completed else "尚无可用任务结果")
 
-    @staticmethod
-    def _count(value):
-        return f"{value:,} 个账号" if value is not None else "未知"
+    def _local_warning_color(self):
+        return PageColors.WARNING_DARK_TEXT if self._host._modern_theme.mode.value == "dark" else PageColors.COMPLETED_WARNING_TEXT_LIGHT
 
-    def _open_completed(self):
+    def _set_composition_presentation(self, snapshot, segments=(), legend=()):
+        if snapshot is not None and not hasattr(snapshot, "details_complete"):
+            # Generic projection remains available to the original overview caller.
+            rows = tuple(LegendEntry(str(index), name, count, "—", False)
+                         for index, (name, count) in enumerate(segments))
+            presentation = Composition(rows, True, sum(count for _, count in segments), "通用任务分类计数")
+            self.donut_chart.set_segments(segments)
+        else:
+            presentation = composition(snapshot)
+            self.donut_chart.set_status_segments(presentation.rows,
+                valid=presentation.valid, total=presentation.total)
+        self.composition_legend.set_presentation(presentation, composition_status_color)
+        self.composition_card.foot.setText(presentation.note)
+        self.composition_card.sync_height()
+
+    def _local_open_status(self, status):
         snapshot = self._completed
-        if snapshot is None:
+        if snapshot is None or self._host.controller.startup_state is StartupState.CLOSING:
+            return
+        if not any(row.key == status and row.enabled for row in composition(snapshot).rows):
+            return
+        self._local_load_detail(status)
+
+    def _local_load_detail(self, status=None):
+        snapshot = self._completed
+        if snapshot is None or self._host.controller.startup_state is StartupState.CLOSING:
             return
         service = self._host.controller.result_dashboard
         self._host._submit_coalesced_background(
@@ -323,10 +321,29 @@ class CompletedOverviewPage(ModernOverviewPage):
                      resource_keys=frozenset({"result_logs"}), dynamic_cancellation=True),
             lambda context: service.selected_task(snapshot.task_log,
                 expected_fingerprint=snapshot.fingerprint, context=context),
-            on_success=self._show_detail,
+            on_success=lambda result: self._local_show_filtered_detail(result, status),
             on_failure=lambda _: self.subtitle.setText(self._result_caption + " · 日志已变化或不可用，请刷新"),
             generation_key="completed_detail",
         )
+
+    def _local_show_filtered_detail(self, snapshot, status):
+        if (self._completed is None or self._completed.fingerprint != snapshot.fingerprint
+                or self._host.controller.startup_state is StartupState.CLOSING):
+            return
+        if status is not None and not any(row.key == status and row.enabled for row in composition(snapshot).rows):
+            return
+        self._show_detail(snapshot)
+        if status is not None:
+            self._host.dashboard_account_search.clear()
+            selector = self._host.dashboard_account_scope
+            selector.setCurrentIndex(selector.findData("status:" + status))
+
+    @staticmethod
+    def _count(value):
+        return f"{value:,} 个账号" if value is not None else "未知"
+
+    def _open_completed(self):
+        self._local_load_detail()
 
     def _show_detail(self, snapshot):
         if self._completed is None or self._completed.fingerprint != snapshot.fingerprint:

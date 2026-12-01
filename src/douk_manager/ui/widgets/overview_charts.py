@@ -181,9 +181,21 @@ class DonutChart(QWidget):
         super().__init__(parent)
         self.setMinimumSize(188, 208)
         self._segments: tuple[tuple[str, int], ...] = ()
+        self._segment_colours = None
+        self._completed_center = False
+        self._completed_total = None
 
     def set_segments(self, segments: tuple[tuple[str, int], ...]) -> None:
         self._segments = tuple((label, max(0, int(value))) for label, value in segments)
+        self._segment_colours = None
+        self._completed_center = False
+        self.update()
+
+    def set_status_segments(self, rows, *, valid: bool, total: int | None) -> None:
+        self._segments = tuple((row.name, row.count) for row in rows) if valid else ()
+        self._segment_colours = tuple(composition_status_color(row.key) for row in rows) if valid else ()
+        self._completed_center = True
+        self._completed_total = total
         self.update()
 
     def paintEvent(self, _event) -> None:  # noqa: N802 - Qt API
@@ -209,7 +221,8 @@ class DonutChart(QWidget):
                 if value <= 0:
                     continue
                 span = -int(round(360 * 16 * value / total))
-                painter.setBrush(QColor(self._COLOURS[index % len(self._COLOURS)]))
+                painter.setBrush(QColor(self._segment_colours[index] if self._segment_colours is not None
+                                       else self._COLOURS[index % len(self._COLOURS)]))
                 painter.drawPie(ring, start, span)
                 start += span
 
@@ -220,7 +233,8 @@ class DonutChart(QWidget):
         font = QFont(painter.font())
         font.setPointSize(9)
         painter.setFont(font)
-        painter.drawText(inner.adjusted(0, -18, 0, -2), Qt.AlignmentFlag.AlignCenter, "总计")
+        painter.drawText(inner.adjusted(0, -18, 0, -2), Qt.AlignmentFlag.AlignCenter,
+                         "已开始" if self._completed_center else "总计")
         painter.setPen(QColor(_chart_theme(self).text_primary))
         font.setPointSize(19)
         font.setBold(True)
@@ -228,8 +242,19 @@ class DonutChart(QWidget):
         painter.drawText(
             inner.adjusted(0, 6, 0, 12),
             Qt.AlignmentFlag.AlignCenter,
-            str(total) if total else "—",
+            (f"{self._completed_total:,}" if self._completed_total is not None else "—")
+            if self._completed_center else (str(total) if total else "—"),
         )
+
+
+COMPOSITION_STATUS_COLOURS = dict(zip(
+    ("downloaded", "all_skipped", "no_eligible_works", "private", "error", "interrupted"),
+    DonutChart._COLOURS,
+))
+
+
+def composition_status_color(status):
+    return COMPOSITION_STATUS_COLOURS.get(str(getattr(status, "value", status)), DonutChart._COLOURS[-1])
 
 
 class HourlyThroughputChart(QWidget):

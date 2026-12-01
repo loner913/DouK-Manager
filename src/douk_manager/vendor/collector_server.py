@@ -57,6 +57,7 @@ from douk_manager.core.profile_url import (
     normalize_url_for_compare as shared_normalize_url_for_compare,
 )
 from douk_manager.core.watchlist import WatchlistError, WatchlistPaths, WatchlistService
+from douk_manager.collector_receipts import ReceiptPublisher, UNAVAILABLE
 
 try:
     from openpyxl import load_workbook
@@ -2723,6 +2724,52 @@ def format_error_for_console(error: CollectorError) -> None:
         safe_console_print(json.dumps(error.details, ensure_ascii=False, indent=2))
 
 
+_RECEIPT_OBSERVER = None
+_RECEIPT_OBSERVER_LOCK = threading.RLock()
+
+
+def _receipt_write_line(line: str) -> None:
+    sys.stdout.write(line)
+    sys.stdout.flush()
+
+
+def _receipt_unavailable() -> None:
+    try:
+        _receipt_write_line(UNAVAILABLE + "\n")
+    except Exception:
+        # Observation must never replace the original HTTP/business result.
+        pass
+
+
+def _begin_receipt_observation(route: str, payload: dict):
+    global _RECEIPT_OBSERVER
+    session = os.environ.get("DOUK_COLLECTOR_RECEIPT_SESSION", "")
+    if os.environ.get("DOUK_MANAGER_SESSION_CHANNEL") != "1" or not session:
+        return None
+    try:
+        with _RECEIPT_OBSERVER_LOCK:
+            if _RECEIPT_OBSERVER is None or _RECEIPT_OBSERVER.session != session:
+                _RECEIPT_OBSERVER = ReceiptPublisher(session, _receipt_write_line)
+            observer = _RECEIPT_OBSERVER
+            request = observer.begin(route, payload)
+            return (observer, request) if request is not None else None
+    except Exception:
+        _receipt_unavailable()
+        return None
+
+
+def _finish_receipt_observation(handler, response: dict) -> None:
+    pending = getattr(handler, "_receipt_request", None)
+    handler._receipt_request = None
+    if pending is None:
+        return
+    try:
+        observer, request = pending
+        observer.complete(request, response)
+    except Exception:
+        _receipt_unavailable()
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = f"DouKCollector/{VERSION}"
 
@@ -2742,6 +2789,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
 
     def _send_json(self, payload: dict[str, Any], status: int = 200) -> None:
+        _finish_receipt_observation(self, payload)
         encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self._cors_headers()
@@ -2774,6 +2822,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json({"ok": False, "code": "NOT_FOUND", "message": "Not found."}, 404)
 
     def do_POST(self) -> None:  # noqa: N802
+        self._receipt_request = None
         # Requests from already-open tabs with a different client version are
         # rejected silently and never read settings_master.json / Excel.  The token
         # remains compatible with the previous release so users can upgrade
@@ -2844,6 +2893,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             observing = route == "/watchlist/observe"
+            self._receipt_request = _begin_receipt_observation(route, payload)
             with critical_section(
                 GLOBAL_LOCK_PATH,
                 timeout=0.0 if observing else 3.0,

@@ -12,14 +12,21 @@ def main(argv: list[str] | None = None) -> int:
         return collector_main()
 
     from PySide6.QtCore import QTimer
+    from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication
 
+    from douk_manager.config import resource_path
     from douk_manager.ui.shell.main_window import ModernMainWindow
 
     app = QApplication([sys.argv[0], *arguments])
     app.setApplicationName("DouK全流程一体化管理器")
     app.setOrganizationName("loner913")
+    app.setWindowIcon(QIcon(str(resource_path("resources/icons/manager.ico"))))
     window = ModernMainWindow()
     window.show()
     QTimer.singleShot(0, window.begin_startup_check)
     return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

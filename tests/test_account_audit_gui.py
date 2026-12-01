@@ -16,13 +16,16 @@ from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop, QThread, QTimer
 from PySide6.QtWidgets import (
     QApplication,
     QHeaderView,
+    QLabel,
     QListWidgetItem,
     QMessageBox,
     QTableView,
+    QTextEdit,
     QWidget,
 )
 
 from douk_manager.background import ClosePolicy, TaskSpec
+from douk_manager.ui.dialogs.account_audit_apply_confirm import AccountAuditApplyConfirmDialog
 from douk_manager.config import AppConfig
 from douk_manager.controller import ControllerError, ManagerController
 from douk_manager.core.account_audit import (
@@ -314,6 +317,9 @@ class AccountAuditTableModelTests(unittest.TestCase):
         model.set_report(_report(1392))
 
         self.assertEqual(model.rowCount(), 1392)
+        for column in range(model.columnCount()):
+            self.assertEqual(model.index(0, column).data(Qt.ItemDataRole.TextAlignmentRole),
+                             Qt.AlignmentFlag.AlignCenter)
         self.assertEqual(model.children(), [])
         model.set_filter("suggest_disable", "")
         self.assertEqual(model.rowCount(), 1)
@@ -332,6 +338,16 @@ class AccountAuditGuiTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def _window(self, root: Path) -> tuple[MainWindow, object]:
+        # A synthetic home alone does not override AppConfig's formal F: defaults.
+        # Bind every business path before constructing the legacy regression window.
+        (root / "Data").mkdir(parents=True, exist_ok=True)
+        AppConfig(
+            engine_exe=str(root / "Engine" / "main.exe"),
+            video_root=str(root / "Video"),
+            index_root=str(root / "Index"),
+            old_screenshot_dir=str(root / "Old"),
+            collector_token="SYNTHETIC_ONLY",
+        ).save(root / "Data" / "app_config.json")
         home_patch = patch.dict(os.environ, {"DOUK_MANAGER_HOME": str(root)})
         home_patch.start()
         window = MainWindow()
@@ -553,14 +569,19 @@ class AccountAuditGuiTests(unittest.TestCase):
                 window.controller.account_audit.preview_decisions = Mock(
                     return_value=preview
                 )
+                confirmation_text = []
+                def cancel_confirmation(dialog):
+                    confirmation_text.append(
+                        "\n".join(label.text() for label in dialog.findChildren(QLabel))
+                        + "\n" + "\n".join(edit.toPlainText() for edit in dialog.findChildren(QTextEdit))
+                    )
+                    dialog.no_button.click()
                 with patch.object(
-                    QMessageBox,
-                    "question",
-                    return_value=QMessageBox.StandardButton.No,
-                ) as question, patch.object(window, "_submit_background") as submit:
+                    AccountAuditApplyConfirmDialog, "exec", cancel_confirmation,
+                ), patch.object(window, "_submit_background") as submit:
                     window._preview_and_apply_account_audit()
                 submit.assert_not_called()
-                confirmation = question.call_args.args[2]
+                confirmation = confirmation_text[0]
                 self.assertIn("A1", confirmation)
                 self.assertIn("A2", confirmation)
                 self.assertIn("A3", confirmation)
@@ -575,9 +596,9 @@ class AccountAuditGuiTests(unittest.TestCase):
                 )
                 window.controller.apply_audit_decisions = Mock(return_value=result)
                 with patch.object(
-                    QMessageBox,
-                    "question",
-                    return_value=int(QMessageBox.StandardButton.Yes),
+                    AccountAuditApplyConfirmDialog,
+                    "exec",
+                    lambda dialog: dialog.apply_button.click(),
                 ), patch.object(
                     window, "_submit_background", return_value="apply-task"
                 ) as submit:
@@ -629,9 +650,9 @@ class AccountAuditGuiTests(unittest.TestCase):
                 output_viewport = window.account_audit_output.viewport()
 
                 with patch.object(
-                    QMessageBox,
-                    "question",
-                    return_value=QMessageBox.StandardButton.Yes,
+                    AccountAuditApplyConfirmDialog,
+                    "exec",
+                    lambda dialog: dialog.apply_button.click(),
                 ), patch.object(
                     window.account_audit_progress,
                     "repaint",
@@ -678,9 +699,9 @@ class AccountAuditGuiTests(unittest.TestCase):
                     return None
 
                 with patch.object(
-                    QMessageBox,
-                    "question",
-                    return_value=QMessageBox.StandardButton.Yes,
+                    AccountAuditApplyConfirmDialog,
+                    "exec",
+                    lambda dialog: dialog.apply_button.click(),
                 ), patch.object(window, "_submit_background", side_effect=reject):
                     window._preview_and_apply_account_audit()
 

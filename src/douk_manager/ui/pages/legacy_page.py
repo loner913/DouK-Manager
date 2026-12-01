@@ -7,7 +7,8 @@ V0.1.7 modernise all feature pages without re-implementing behaviour.
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from ..widgets.buttons import declare_button_role
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QShowEvent
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QLineEdit,
     QListView,
     QListWidget,
@@ -39,47 +41,12 @@ from PySide6.QtWidgets import (
 )
 
 from ..theme.tokens import UiMetrics
+from ..widgets.page_header import PageHeader
 from .feature_reflow import reflow_feature_page
 from .layout_polish import polish_feature_card_geometry
-
-
-_PRIMARY_HINTS = (
-    "创建并",
-    "创建、激活",
-    "开始下载",
-    "开始执行",
-    "生成全部批次",
-    "重新审计",
-    "按顺序运行已选",
-    "启动采集服务",
-    "立即安全归档截图",
-    "立即刷新索引",
-    "立即刷新结果",
-    "保存全部设置",
-    "执行回退",
-    "保存各路径",
-    "保存配置",
-    "应用",
-)
-_DANGER_HINTS = (
-    "取消全部",
-    "取消当前",
-    "停止采集",
-    "停止任务",
-    "删除",
-    "清空",
-)
-
-
-def _button_role(text: str) -> str:
-    normalised = "".join(text.split())
-    if normalised in ("应用为正式setting", "按顺序运行已选"):
-        return "secondary"
-    if any(hint in normalised for hint in _DANGER_HINTS):
-        return "danger"
-    if any(hint in normalised for hint in _PRIMARY_HINTS):
-        return "primary"
-    return "secondary"
+from .account_audit_page import attach_audit_viewport
+from .watchlist_page import attach_watchlist_viewport
+from .download_results_page import attach_download_results_viewport
 
 
 def mark_legacy_descendants(root: QWidget) -> None:
@@ -112,7 +79,7 @@ def mark_legacy_descendants(root: QWidget) -> None:
             widget.setProperty("legacyModernized", True)
             if isinstance(widget, (QCheckBox, QRadioButton)):
                 continue
-            widget.setProperty("legacyRole", _button_role(widget.text()))
+            declare_button_role(widget, widget.property("legacyRole") or "secondary")
         # Re-polish because many V0.1.6 widgets already existed before the
         # modern stylesheet was installed.
         widget.style().unpolish(widget)
@@ -136,6 +103,7 @@ class ModernLegacyPage(QWidget):
         self,
         legacy_page: QWidget,
         *,
+        slug: str,
         title: str,
         subtitle: str,
         parent: QWidget | None = None,
@@ -144,6 +112,7 @@ class ModernLegacyPage(QWidget):
         self.setProperty("modernUi", True)
         self.setObjectName("modernLegacyPage")
         self.legacy_page = legacy_page
+        self.page_slug = slug
         self.page_title = title
         self.layout_profile: str | None = None
         self.layout_reflow_error: Exception | None = None
@@ -152,11 +121,15 @@ class ModernLegacyPage(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
+        self.page_header = PageHeader(title, subtitle, self)
+        root.addWidget(self.page_header)
+
         self.scroll = QScrollArea(self)
         self.scroll.setObjectName("modernLegacyScroll")
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.scroll.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         root.addWidget(self.scroll)
 
         canvas = QWidget(self.scroll)
@@ -166,22 +139,15 @@ class ModernLegacyPage(QWidget):
 
         layout = QVBoxLayout(canvas)
         layout.setContentsMargins(
-            UiMetrics.PAGE_MARGIN,
+            UiMetrics.CONTENT_GUTTER,
             22,
-            UiMetrics.PAGE_MARGIN,
+            UiMetrics.CONTENT_GUTTER,
             UiMetrics.PAGE_MARGIN,
         )
         layout.setSpacing(14)
-
-        heading = QHBoxLayout()
-        heading.setSpacing(12)
-        text = QVBoxLayout()
-        text.setSpacing(3)
-        title_label = QLabel(title, canvas)
-        title_label.setObjectName("modernPageTitle")
-        text.addWidget(title_label)
-        heading.addLayout(text, 1)
-        layout.addLayout(heading)
+        if slug == "account-task":
+            # Keep the scroll canvas constraints in step with natural card sizes.
+            layout.setSizeConstraint(QLayout.SizeConstraint.SetMinAndMaxSize)
 
         self.surface = QFrame(canvas)
         self.surface.setProperty("modernUi", True)
@@ -199,7 +165,7 @@ class ModernLegacyPage(QWidget):
         legacy_page.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._mark_descendants(legacy_page)
         try:
-            self.layout_profile = reflow_feature_page(legacy_page, title)
+            self.layout_profile = reflow_feature_page(legacy_page, slug)
             polish_feature_card_geometry(legacy_page)
             legacy_page.setProperty("legacyReflowed", True)
             # Keep optional usage guidance accessible without stacking another
@@ -214,15 +180,16 @@ class ModernLegacyPage(QWidget):
                     guidance.append(widget)
                     widget.hide()
             if guidance:
-                help_button = QPushButton("使用说明", canvas)
+                help_button = declare_button_role(QPushButton("使用说明", canvas), "secondary")
                 help_button.setObjectName("modernPageHelp")
                 help_button.setCheckable(True)
                 for widget in guidance:
                     help_button.toggled.connect(widget.setVisible)
-                heading.addWidget(help_button, 0, Qt.AlignmentFlag.AlignVCenter)
+                self.page_header.add_action(help_button)
         except Exception as exc:  # Defensive: visual reflow must never remove V0.1.6 access.
             self.layout_reflow_error = exc
             legacy_page.setProperty("legacyReflowed", False)
+            self._show_reflow_warning(root, exc)
         surface_layout.addWidget(legacy_page, 1)
 
         # QTabWidget hides inactive pages explicitly. That hidden flag survives
@@ -231,10 +198,109 @@ class ModernLegacyPage(QWidget):
         legacy_page.show()
 
         layout.addWidget(self.surface, 1)
+        if slug == "account-task" and self.layout_reflow_error is None:
+            self._install_task_canvas_sync()
+        if slug == "account-audit" and self.layout_reflow_error is None:
+            attach_audit_viewport(self, canvas)
+        if slug == "watchlist" and self.layout_reflow_error is None:
+            attach_watchlist_viewport(self, canvas)
+        if slug == "download-results" and self.layout_reflow_error is None:
+            attach_download_results_viewport(self, canvas)
 
-    @staticmethod
-    def _button_role(text: str) -> str:
-        return _button_role(text)
+    def _install_task_canvas_sync(self) -> None:
+        hint = self.legacy_page.findChild(QLabel, "taskQuickNameHint")
+        if hint is None:
+            return
+        owner = hint.parentWidget()
+        card = owner
+        while card is not None and not card.property("legacySectionCard"):
+            card = card.parentWidget()
+        if card is None or card.layout() is None:
+            return
+        self._task_form_hint = hint
+        self._task_form_card = card
+        self._task_canvas_syncing = False
+        for widget in (hint, owner, card, self.legacy_page, self.scroll.widget(), self.scroll.viewport()):
+            widget.installEventFilter(self)
+        self._sync_task_canvas_geometry()
+
+    def _sync_task_canvas_geometry(self) -> None:
+        if getattr(self, "_task_canvas_syncing", True):
+            return
+        self._task_canvas_syncing = True
+        try:
+            hint = self._task_form_hint
+            sync = getattr(hint, "sync_content_geometry", None)
+            if callable(sync):
+                sync()
+            card = self._task_form_card
+            box = card.layout()
+            natural = box.totalMinimumSize().height()
+            if box.hasHeightForWidth():
+                natural = max(natural, box.totalHeightForWidth(card.width()))
+            changed = card.minimumHeight() != natural or card.maximumHeight() != natural
+            if changed:
+                card.setFixedHeight(natural)
+                card.updateGeometry()
+            layouts = (self.legacy_page.layout(), self.surface.layout(), self.scroll.widget().layout())
+            for layout in layouts:
+                if changed:
+                    layout.invalidate()
+                layout.activate()
+            canvas = self.scroll.widget()
+            layout = canvas.layout()
+            natural = layout.totalMinimumSize().height()
+            if layout.hasHeightForWidth():
+                natural = max(natural, layout.totalHeightForWidth(canvas.width()))
+            height = max(self.scroll.viewport().height(), natural)
+            if canvas.height() != height:
+                canvas.resize(canvas.width(), height)
+                layout.activate()
+        finally:
+            self._task_canvas_syncing = False
+
+    def eventFilter(self, watched, event):
+        if self.page_slug == "account-task" and hasattr(self, "_task_form_card") and event.type() in (
+            QEvent.Type.LayoutRequest, QEvent.Type.Resize, QEvent.Type.Show,
+            QEvent.Type.FontChange, QEvent.Type.StyleChange,
+        ):
+            self._sync_task_canvas_geometry()
+        return super().eventFilter(watched, event)
+
+    def _show_reflow_warning(self, root: QVBoxLayout, error: Exception) -> None:
+        warning = QFrame(self)
+        warning.setObjectName("modernReflowWarning")
+        warning.setProperty("modernUi", True)
+        content = QVBoxLayout(warning)
+        content.setContentsMargins(14, 10, 14, 10)
+        content.setSpacing(8)
+        row = QHBoxLayout()
+        label = QLabel("页面布局调整失败，已保留原页面操作入口", warning)
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setWordWrap(True)
+        row.addWidget(label, 1)
+        self.reflow_reason_button = declare_button_role(QPushButton("查看原因", warning), "secondary")
+        self.reflow_reason_button.setCheckable(True)
+        self.reflow_reason_button.setAccessibleName("查看布局调整失败原因")
+        row.addWidget(self.reflow_reason_button)
+        content.addLayout(row)
+        self.reflow_reason = QPlainTextEdit(warning)
+        self.reflow_reason.setObjectName("modernReflowReason")
+        self.reflow_reason.setReadOnly(True)
+        self.reflow_reason.setAccessibleName("布局调整失败原因")
+        self.reflow_reason.setPlainText(f"{type(error).__name__}: {error}")
+        self.reflow_reason.setMinimumHeight(120)
+        self.reflow_reason.setMaximumHeight(240)
+        self.reflow_reason.hide()
+        self.reflow_reason_button.toggled.connect(self._toggle_reflow_reason)
+        content.addWidget(self.reflow_reason)
+        self.reflow_warning = warning
+        root.insertWidget(1, warning)
+
+    def _toggle_reflow_reason(self, expanded: bool) -> None:
+        self.reflow_reason.setVisible(expanded)
+        self.reflow_reason_button.setText("收起原因" if expanded else "查看原因")
+        self.reflow_reason_button.setAccessibleName("收起布局调整失败原因" if expanded else "查看布局调整失败原因")
 
     def _mark_descendants(self, root: QWidget) -> None:
         """Attach presentation properties only; do not change behaviour/state."""
@@ -246,6 +312,8 @@ class ModernLegacyPage(QWidget):
         # the active page, without touching any child control's own visibility.
         if self.legacy_page.isHidden():
             self.legacy_page.show()
+        if self.page_slug == "account-task" and hasattr(self, "_task_form_card"):
+            self._sync_task_canvas_geometry()
 
 
 __all__ = ["ModernLegacyPage", "mark_legacy_descendants"]

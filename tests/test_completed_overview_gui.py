@@ -59,18 +59,27 @@ class CompletedOverviewGuiTests(unittest.TestCase):
                         page.attention_card.findChild(QLabel, "modernSectionTitle").text(),
                         "上次任务异常",
                     )
-                    self.assertTrue(
-                        page.composition_legend.alignment()
-                        & Qt.AlignmentFlag.AlignTop
-                    )
-                    self.assertLessEqual(
-                        page.composition_legend.geometry().top(),
-                        page.donut_chart.geometry().top(),
-                    )
+                    self.assertLessEqual(abs(page.composition_card.title.y() - page.composition_legend.y()), 2)
+                    self.assertTrue(page.donut_chart.isVisible())
+                    self.assertEqual(page.donut_chart.width(), 236)
+                    self.assertEqual(page.donut_chart.height(), 236)
+                    self.assertGreater(sum(value for _, value in page.donut_chart._segments), 0)
+                    chart_image = page.donut_chart.grab().toImage()
+                    visible_colours = {
+                        chart_image.pixelColor(x, y).name().upper()
+                        for y in range(chart_image.height())
+                        for x in range(chart_image.width())
+                    }
+                    segment_colours = {
+                        page.donut_chart._COLOURS[index].upper()
+                        for index, (_, value) in enumerate(page.donut_chart._segments)
+                        if value > 0
+                    }
+                    self.assertTrue(segment_colours & visible_colours)
                     self.assertEqual(page.throughput_value.text(), "8.0 账号/分钟")
-                    self.assertIn("98.1%", page.composition_legend.text())
-                    for color in page.donut_chart._COLOURS[:6]:
-                        self.assertIn(color, page.composition_legend.text())
+                    self.assertIn("98.1%", [row.ratio_label.text() for row in page.composition_legend.rows])
+                    for color in (page.donut_chart._COLOURS[0], page.donut_chart._COLOURS[4]):
+                        self.assertIn(color, [row.mark.color for row in page.composition_legend.rows])
                     for theme in range(2):
                         for width, height in ((1680, 1050), (2560, 1400), (1100, 800)):
                             window.resize(width, height)
@@ -136,12 +145,14 @@ class CompletedOverviewGuiTests(unittest.TestCase):
                         self.assertEqual(page.attention_page_label.text(), f"1–{len(accounts)} / {len(accounts)}")
                         self.assertEqual({label.text() for label in page.attention_card.findChildren(
                             type(page.attention_value), "modernAttentionTitle") if label.isVisible()}, accounts)
-                    self.assertIn("30.0%", page.composition_legend.text())
+                    self.assertIn("30.0%", [row.ratio_label.text() for row in page.composition_legend.rows])
                     task.unlink()
                     page.refresh_button.click()
                     self.settle(window)
                     self.assertIsNone(page._completed)
                     self.assertEqual(page.throughput_value.text(), "—")
+                    self.assertTrue(page.donut_chart.isVisible())
+                    self.assertEqual(page.donut_chart._segments, ())
                     self.assertFalse(page.queue_button.isEnabled())
                 finally:
                     self.settle(window)

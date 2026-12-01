@@ -12,6 +12,7 @@ from douk_manager.core.engine import (
     ProcessProbe,
     ProcessProbeState,
 )
+from douk_manager.core.json_store import read_json
 from douk_manager.core.locks import critical_section
 from douk_manager.core.watchlist import WatchlistService
 
@@ -213,6 +214,17 @@ class StartupSafetyService:
 
                 self._checkpoint(token)
                 try:
+                    from douk_manager.core.interrupted_snapshot_store import InterruptedSnapshotStore
+                    from douk_manager.core.resume_activation import ResumeActivation
+                    store = InterruptedSnapshotStore(self.paths.data / "InterruptedSnapshots")
+                    ResumeActivation(store, self.paths.active_settings).recover_locked(engine_safe=True)
+                except Exception:
+                    return self._failure(generation, StartupStage.COMMAND_RECOVERY,
+                        "临时续跑配置恢复待核对，保持只读。", "RESUME_ACTIVATION_REQUIRES_REVIEW",
+                        health, process_probe=process_probe)
+
+                self._checkpoint(token)
+                try:
                     self.backup.validate_live_data()
                 except Exception as exc:
                     return self._failure(
@@ -288,6 +300,7 @@ class StartupSafetyService:
                 process_probe=process_probe,
                 startup_backup=startup_backup,
             )
+        health.update(self._master_count_snapshot())
         return StartupSafetyResult(
             generation=generation,
             success=True,
@@ -301,6 +314,22 @@ class StartupSafetyService:
             recovered_command=bool(recovered_command),
             watchlist_installation_id=watchlist_installation_id,
         )
+
+    def _master_count_snapshot(self) -> dict[str, Any]:
+        """Diagnostic counts must not change the startup safety outcome."""
+        try:
+            accounts = read_json(self.paths.master_settings).get("accounts_urls")
+            if not isinstance(accounts, list):
+                raise ValueError("accounts_urls is not a list")
+            return {
+                "master_positions": len(accounts),
+                "master_valid_urls": sum(
+                    1 for item in accounts
+                    if isinstance(item, dict) and str(item.get("url", "")).strip()
+                ),
+            }
+        except Exception as exc:
+            return {"master_error": str(exc)}
 
     def _prepare_watchlist_startup(self) -> tuple[Path, str]:
         observation_paths = self._observation_paths()

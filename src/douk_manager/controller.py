@@ -5,6 +5,7 @@ import uuid
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from douk_manager.config import AppConfig, ManagedPaths, application_root, update_config
@@ -34,14 +35,21 @@ from douk_manager.core.engine_update import (
     EngineUpdateService,
 )
 from douk_manager.core.json_store import read_json
+from douk_manager.core.interrupted_queue import QueueTemplate, InterruptedQueueError
+from douk_manager.core.interrupted_snapshot_store import InterruptedSnapshotStore
+from douk_manager.core.resume_activation import ResumeActivation
+from douk_manager.core.queue_interruption_service import QueueInterruptionService
 from douk_manager.core.locks import LockBusyError, critical_section
 from douk_manager.core.selector import compact_numbers
 from douk_manager.core.settings_tasks import (
     ActivatedTask,
     EarliestRule,
     GeneratedTask,
+    MasterEarliestPreview,
+    MasterEarliestResult,
     SettingsTaskService,
 )
+from douk_manager.core.task_naming import quick_task_name
 from douk_manager.core.task_order import TaskOrderService
 from douk_manager.core.profile_url import (
     FormalAccountRef,
@@ -135,6 +143,8 @@ class ManagerController:
         )
         self.result_dashboard = ResultDashboardService(self.paths.download_task_logs)
         self.engine = EngineService(self.paths, self.config, self.backup)
+        store = InterruptedSnapshotStore(self.paths.data / "InterruptedSnapshots")
+        self.interrupted_queue = QueueInterruptionService(store, ResumeActivation(store, self.paths.active_settings))
         self.engine_updates = EngineUpdateService(
             self.paths,
             self.backup,
@@ -378,6 +388,9 @@ class ManagerController:
             return self.read_only_reason
         try:
             with critical_section(self.paths.lock_file, timeout=5.0):
+                service = getattr(self, "interrupted_queue", None)
+                if service is not None:
+                    service.activation.recover_locked(engine_safe=not self.engine.external_running())
                 if self._observation_files_are_configured():
                     watchlist = WatchlistService(self.paths)
                     watchlist.block_writes(locked=True)
@@ -424,6 +437,9 @@ class ManagerController:
 
     def require_safe_write(self) -> None:
         self.require_operational_ready("写入正式数据")
+        service = getattr(self, "interrupted_queue", None)
+        if service is not None and service.activation.pending():
+            raise ControllerError("ACTIVATION_UNRESOLVED")
         self.require_download_lifecycle_idle()
         if self.engine.external_running():
             raise ControllerError("下载引擎正在运行，禁止修改配置或重新备份。")
@@ -558,11 +574,12 @@ class ManagerController:
         w_id: int,
         *,
         expected_revision: int,
+        archive_note: str | None = None,
         context: OperationContext | None = None,
     ) -> WatchlistSnapshot:
         self._require_operational_ready_with_context("归档观察账号", context=context)
         self.require_safe_write()
-        return self.watchlist.archive(w_id, expected_revision=expected_revision)
+        return self.watchlist.archive(w_id, expected_revision=expected_revision, archive_note=archive_note)
 
     def restore_watchlist(
         self,
@@ -701,6 +718,33 @@ class ManagerController:
         return self.tasks.preview_with_private_filter(
             expression, matches, validity_days, decisions
         )
+
+    def preview_master_earliest(self, expression: str, rule: EarliestRule) -> MasterEarliestPreview:
+        self.require_operational_ready('预览主档earliest')
+        return self.tasks.preview_master_earliest(expression, rule)
+
+    def persist_master_earliest(
+        self, expression: str, rule: EarliestRule, *, expected_master_hash: str,
+        context: OperationContext | None = None,
+    ) -> MasterEarliestResult:
+        self._require_operational_ready_with_context('写入主档earliest', context=context)
+        self.require_download_lifecycle_idle()
+        if self.engine.external_running():
+            raise ControllerError('下载引擎正在运行，禁止写入主档earliest。')
+        if self.collector.running or self.collector.health():
+            raise ControllerError('账号采集服务运行时不能写入主档earliest。')
+        if context is not None:
+            context.raise_if_cancelled()
+        result = self.tasks.persist_master_earliest(
+            expression, rule, expected_master_hash=expected_master_hash, context=context,
+        )
+        self.logger.info('主档earliest：修改=%s；备份=%s；写后SHA=%s',
+            len(result.preview.changed_numbers), result.backup_path, result.master_sha256_after)
+        return result
+
+    def generate_quick_task_name(self, days: int) -> str:
+        self.require_operational_ready('生成快捷名称')
+        return quick_task_name(self.tasks.master_account_count(), days)
 
     def create_task(
         self,
@@ -1028,6 +1072,10 @@ class ManagerController:
             managed=target is not None and target is current,
         )
         result = self.engine.cancel_batch(run)
+        if target is not None and isinstance(getattr(target, "resume_run_id", None), str) and target.resume_run_id:
+            self.restore_resume_settings(target)
+            if self.engine.current is target:
+                self.engine.current = None
         self._last_engine_running = False
         self.logger.info("用户取消当前下载及全部待执行队列任务：任务日志=%s", result)
         return result
@@ -1048,7 +1096,181 @@ class ManagerController:
         return result
 
     def release_download_lifecycle(self) -> None:
+        service = getattr(self, "interrupted_queue", None)
+        if service is not None:
+            service.release()
         self._download_lifecycle_active = False
+
+    def bind_queue_inputs(self, task_paths=()) -> bool:
+        """Capture inputs without changing ordinary queue activation behaviour."""
+        service = getattr(self, "interrupted_queue", None)
+        if service is None:
+            return False
+        try:
+            options = {"batch_accounts": self.config.batch_accounts, "rest_seconds": self.config.rest_seconds}
+            documents = [(p.name, self.tasks.preview_existing_task(p)) for p in task_paths]
+            if not documents:
+                documents = [("current settings.json", read_json(self.paths.active_settings))]
+            templates = tuple(QueueTemplate.capture(str(uuid.uuid4()), index, name, document,
+                tuple(n for n, row in enumerate(document["accounts_urls"], 1) if row.get("enable", True)
+                      and isinstance(row.get("url"), str) and row["url"].strip()), options)
+                for index, (name, document) in enumerate(documents, 1))
+            post = {key: getattr(self.config, key) for key in
+                    ("screenshot_post_mode", "index_post_mode", "cleanup_after_index")}
+            post.update({key: str(getattr(self.paths, key)) for key in
+                         ("screenshot_inbox", "video_root", "index_root", "index_refresh_logs", "index_cleanup_logs")})
+            service.bind(templates, task_paths, post)
+            return True
+        except Exception:
+            # Ordinary download still follows its original path. Capture is
+            # unavailable rather than invented from a later edited template.
+            self.logger.warning("QUEUE_BASELINE_UNAVAILABLE")
+            return False
+
+    def bind_started_run(self, run, generation):
+        service = getattr(self, "interrupted_queue", None)
+        if service is None:
+            return
+        if service.context is None:
+            self.bind_queue_inputs()
+        if service.context is not None:
+            try:
+                service.bind_run(run, read_json(self.paths.active_settings), generation)
+            except Exception:
+                service.context.baseline_error = "ORIGINAL_INPUT_CHANGED"
+                self.logger.warning("QUEUE_BASELINE_CHANGED")
+
+    def list_saved_queues(self):
+        self._require_runtime_diagnostic()
+        return self.interrupted_queue.list_saved()
+
+    def preview_saved_queue(self, snapshot_id, mode="original", overrides=None, shutdown=False, date_rules=None):
+        self._require_runtime_diagnostic()
+        if mode not in {"original", "current", "custom"} or type(shutdown) is not bool:
+            raise ControllerError("INVALID_RESUME_PARAMETERS")
+        snapshot = self.interrupted_queue.store.load_snapshot(snapshot_id)
+        from .core.resume_dates import normalize_date_rules
+        dates = normalize_date_rules(date_rules, (t.template_id for t in snapshot.templates))
+        if mode == "custom" and (not isinstance(overrides, dict) or
+                set(overrides) - {t.template_id for t in snapshot.templates}):
+            raise ControllerError("INVALID_PARAMETER_TEMPLATE")
+        current = (self.config.batch_accounts, self.config.rest_seconds) if mode == "current" else ()
+        options = {}
+        for template in snapshot.templates:
+            value = dict((overrides or {}).get(template.template_id, {})) if mode == "custom" else {}
+            if mode == "current":
+                value.update(batch_accounts=current[0], rest_seconds=current[1])
+            if set(value) - {"batch_accounts", "rest_seconds"}:
+                raise ControllerError("INVALID_RESUME_PARAMETERS")
+            value["shutdown_after"] = shutdown
+            options[template.template_id] = value
+        return self.interrupted_queue.preview_saved(snapshot_id, self.tasks.load_master(),
+            run_overrides=options, current_options=current, **({"date_rules": dates} if dates else {}))
+
+    def confirm_saved_queue(self, preview, accepted_pending=False):
+        self.require_operational_ready("确认续跑")
+        if preview.current_options and preview.current_options != (self.config.batch_accounts, self.config.rest_seconds):
+            raise ControllerError("CURRENT_PARAMETERS_CHANGED")
+        return self.interrupted_queue.confirm_saved(preview, self.tasks.load_master(), accepted_pending=accepted_pending)
+
+    def mark_saved_queue_reviewed(self, snapshot_id, run_id, template_id, expected_revision):
+        self.require_operational_ready("登记中断作品人工复核")
+        return self.interrupted_queue.mark_reviewed(snapshot_id, run_id, template_id, expected_revision=expected_revision)
+
+    def prepare_saved_queue(self, confirmed):
+        self.require_safe_write()
+        result = self.interrupted_queue.prepare(confirmed, self.tasks.load_master)
+        self._download_lifecycle_active = True
+        return result
+
+    def start_resume_download(self, pause_after_exit=False):
+        self.require_operational_ready("续跑已确认队列")
+        service = self.interrupted_queue
+        if service.context is None or service.context.confirmed is None:
+            raise ControllerError("RESUME_CONTEXT_REQUIRED")
+        if service.phase != "RUNNING":
+            raise ControllerError("RESUME_START_REQUIRES_REVIEW")
+        if service.activation.pending():
+            raise ControllerError("ACTIVATION_UNRESOLVED")
+        try:
+            run = self.engine.start(pause_after_exit=pause_after_exit, resume_service=service)
+            self._download_lifecycle_active = True
+            service.resume_started(run)
+            return run
+        except Exception:
+            current = getattr(self.engine, "current", None)
+            owned = current is not None and getattr(current, "resume_run_id", None) == service.context.confirmed.resume_run_id
+            service.phase = "REVIEW_REQUIRED"
+            service.stopped = not owned
+            if owned:
+                self._download_lifecycle_active = True
+            else:
+                self._download_lifecycle_active = False
+                try:
+                    from douk_manager.core.interrupted_queue import RuntimeEvent
+                    service.store.append_event(service.context.baseline.snapshot_id,
+                        RuntimeEvent("RUN_STATUS", service.context.confirmed.resume_run_id, "FAILED"),
+                        expected_revision=service.store.revision(service.context.baseline.snapshot_id))
+                except Exception:
+                    pass
+            raise ControllerError("RESUME_START_REQUIRES_REVIEW") from None
+
+    def save_queue_interruption(self, operation_id):
+        try:
+            self.require_managed_runtime_control("保存并中断", managed=self.interrupted_queue.context is not None)
+            return self.interrupted_queue.save_and_request_stop(operation_id, self.engine.stop_for_snapshot)
+        except Exception:
+            if self.interrupted_queue.phase == "CAPTURE_BARRIER":
+                self.interrupted_queue.phase = "RUNNING"
+            raise ControllerError("INTERRUPTION_SAVE_OR_STOP_FAILED") from None
+
+    def restore_resume_settings(self, run):
+        if not isinstance(getattr(run, "resume_run_id", None), str) or not run.resume_run_id:
+            return
+        service = self.interrupted_queue
+        stopped = False
+        try:
+            if not self.engine.snapshot_run_stopped(run):
+                raise ControllerError("RESUME_STOP_NOT_CONFIRMED")
+            with critical_section(self.paths.lock_file):
+                stopped = not self.engine.external_running()
+                service.activation.recover_locked(
+                    engine_safe=stopped,
+                    expected_owner=(run.resume_run_id, getattr(run, "resume_snapshot_id", None),
+                                    getattr(run, "interrupted_template_id", None)),
+                )
+        except Exception:
+            self.mark_resume_settings_for_review(run, stopped=stopped)
+            raise ControllerError("RESUME_ACTIVATION_REQUIRES_REVIEW") from None
+
+    def mark_resume_settings_for_review(self, run, *, stopped=False):
+        service = self.interrupted_queue
+        if service.phase == "RUNNING" and service.context is not None and service.context.run is run:
+            service.phase, service.stopped = "REVIEW_REQUIRED", stopped
+        self.read_only_reason = "RESUME_ACTIVATION_REQUIRES_REVIEW"
+        if getattr(self, "startup_state", None) is not StartupState.CLOSING:
+            self.startup_state = StartupState.DEGRADED_READ_ONLY
+
+    def finalize_queue_interruption(self, operation_id, normally_finished=False):
+        service = self.interrupted_queue
+        run = service.context.run
+        stopped = run is None or self.engine.snapshot_run_stopped(run)
+        try:
+            if run is not None:
+                self.restore_resume_settings(run)
+            result = service.finalize(operation_id, stopped=stopped, normally_finished=normally_finished)
+            if run is not None and self.engine.current is run:
+                self.engine.current = None
+            return result
+        except Exception:
+            service.phase = "REVIEW_REQUIRED"
+            service.stopped = stopped
+            raise ControllerError("INTERRUPTION_FINAL_EVIDENCE_REQUIRES_REVIEW") from None
+
+    def download_post_config(self):
+        service = getattr(self, "interrupted_queue", None)
+        options = service.post_options() if service else None
+        return SimpleNamespace(**options) if options is not None else self.config
 
     def activate_and_start(
         self,
@@ -1259,6 +1481,29 @@ class ManagerController:
         self._last_collector_running = False
         self.logger.info("账号采集服务已停止")
 
+    def collector_observation_snapshot(self, *, read: bool = False) -> dict:
+        collector = self.collector
+        reader = getattr(collector, "receipt_snapshot", None)
+        snapshot = reader(read=read) if callable(reader) else None
+        snapshot = snapshot if isinstance(snapshot, dict) else dict(session="", latest=None, problem="")
+        binding = getattr(collector, "receipt_binding", None)
+        return dict(receipt=snapshot, owned=collector.running,
+                    binding=binding() if callable(binding) else None,
+                    start_state=getattr(collector, "receipt_start_state", "not_started"),
+                    checked_at=getattr(collector, "receipt_health_checked_at", ""))
+
+    def check_collector_service(self, context: OperationContext | None = None) -> dict:
+        if self.startup_state not in (StartupState.READY, StartupState.DEGRADED_READ_ONLY):
+            raise ControllerError("当前启动状态不允许检查采集服务。")
+        if context is not None:
+            context.raise_if_cancelled()
+        responding = self.collector.health()
+        if context is not None:
+            context.raise_if_cancelled()
+        from datetime import datetime, timezone
+        return dict(owned=self.collector.running, responding=responding,
+                    checked_at=datetime.now(timezone.utc).isoformat())
+
     def migrate_collector(self) -> MigrationResult:
         self.require_safe_write()
         if self.collector.running or self.collector.health():
@@ -1285,10 +1530,12 @@ class ManagerController:
         return self._organize_screenshots(context=context)
 
     def _organize_screenshots(
-        self, *, context: OperationContext | None = None
+        self, *, context: OperationContext | None = None, post_options: dict | None = None
     ) -> ScreenshotResult:
+        options = post_options or {}
         result = self.screenshots.execute(
-            self.paths.screenshot_inbox, self.paths.video_root, context=context
+            Path(options.get("screenshot_inbox", self.paths.screenshot_inbox)),
+            Path(options.get("video_root", self.paths.video_root)), context=context
         )
         self.logger.info("截图归档完成：移动%s张", result.moved)
         return result
@@ -1298,12 +1545,13 @@ class ManagerController:
         return self._refresh_index(context=context)
 
     def _refresh_index(
-        self, *, context: OperationContext | None = None
+        self, *, context: OperationContext | None = None, post_options: dict | None = None
     ) -> IndexResult:
+        options = post_options or {}
         arguments = (
-            self.paths.video_root,
-            self.paths.index_root,
-            self.paths.index_refresh_logs,
+            Path(options.get("video_root", self.paths.video_root)),
+            Path(options.get("index_root", self.paths.index_root)),
+            Path(options.get("index_refresh_logs", self.paths.index_refresh_logs)),
         )
         result = (
             self.indexer.refresh(*arguments)
@@ -1319,12 +1567,13 @@ class ManagerController:
         return self._cleanup_index(context=context)
 
     def _cleanup_index(
-        self, *, context: OperationContext | None = None
+        self, *, context: OperationContext | None = None, post_options: dict | None = None
     ) -> IndexResult:
+        options = post_options or {}
         arguments = (
-            self.paths.video_root,
-            self.paths.index_root,
-            self.paths.index_cleanup_logs,
+            Path(options.get("video_root", self.paths.video_root)),
+            Path(options.get("index_root", self.paths.index_root)),
+            Path(options.get("index_cleanup_logs", self.paths.index_cleanup_logs)),
         )
         result = (
             self.indexer.cleanup(*arguments)
@@ -1352,6 +1601,7 @@ class ManagerController:
         timing: str,
         *,
         context: OperationContext | None = None,
+        post_options: dict | None = None,
     ) -> list[str]:
         if context is not None:
             context.raise_if_cancelled()
@@ -1368,21 +1618,52 @@ class ManagerController:
         if context is not None:
             context.raise_if_cancelled()
 
-        run_screenshots = self.config.screenshot_post_mode == timing
-        run_index = self.config.index_post_mode == timing
-        run_cleanup = run_index and bool(self.config.cleanup_after_index)
+        service = getattr(self, "interrupted_queue", None)
+        if post_options is None and service is not None:
+            post_options = service.post_options()
+        if service is not None and service.context is not None and service.context.confirmed and service.context.run is not None:
+            self.restore_resume_settings(service.context.run)
+        config = SimpleNamespace(**post_options) if post_options is not None else self.config
+        run_screenshots = config.screenshot_post_mode == timing
+        run_index = config.index_post_mode == timing
+        run_cleanup = run_index and bool(config.cleanup_after_index)
         messages: list[str] = []
-        if run_screenshots:
-            result = self._organize_screenshots(context=context)
-            messages.append(f"截图归档：{result.moved}张")
-        if context is not None:
-            context.raise_if_cancelled()
-        if run_index:
-            index_result = self._refresh_index(context=context)
-            messages.append(index_result.display_summary("索引刷新"))
-        if context is not None:
-            context.raise_if_cancelled()
-        if run_cleanup:
-            cleanup_result = self._cleanup_index(context=context)
-            messages.append(cleanup_result.display_summary("失效快捷方式清理"))
+        steps = (("screenshots", run_screenshots, self._organize_screenshots, "截图归档", "正在截图归档", "截图归档已完成"),
+                 ("index", run_index, self._refresh_index, "索引刷新", "正在刷新索引", "索引刷新已完成"),
+                 ("cleanup", run_cleanup, self._cleanup_index, "失效快捷方式清理", "正在清理复查", "清理复查已完成"))
+        for action, enabled, execute, label, running_text, completed_text in steps:
+            if context is not None:
+                context.raise_if_cancelled()
+            tracked = service is not None and service.context is not None
+            if tracked:
+                key = (timing, service.context.current_template_id if timing == "batch" else None, action)
+                status = service.post_states().get(key)
+                if status in {"COMPLETED", "DISABLED"}:
+                    continue
+                if status in {"RUNNING", "FAILED", "UNCERTAIN"}:
+                    raise ControllerError("POST_ACTION_REQUIRES_REVIEW")
+                service.post_event(timing, action, "RUNNING" if enabled else "DISABLED")
+            if not enabled:
+                continue
+            try:
+                if context is not None:
+                    from .operation import OperationProgress
+                    context.report_progress(OperationProgress(f"queue_post:{action}:running", running_text))
+                kwargs = {"context": context}
+                if post_options is not None:
+                    kwargs["post_options"] = post_options
+                result = execute(**kwargs)
+                messages.append(f"截图归档：{result.moved}张" if action == "screenshots" else result.display_summary(label))
+                if tracked:
+                    service.post_event(timing, action, "COMPLETED")
+            except Exception:
+                if tracked:
+                    try:
+                        service.post_event(timing, action, "FAILED")
+                    except Exception:
+                        pass  # Durable RUNNING/incomplete append remains uncertain.
+                raise
+            if context is not None:
+                from .operation import OperationProgress
+                context.report_progress(OperationProgress(f"queue_post:{action}:completed", completed_text))
         return messages

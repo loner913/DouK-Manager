@@ -1188,6 +1188,9 @@ class EngineRollbackGuiTests(unittest.TestCase):
         self.assertEqual(table.item(0, 5).text(), "known-good")
         self.assertEqual(table.item(1, 4).text(), "不可用")
         self.assertTrue(table.item(0, 5).flags() & Qt.ItemFlag.ItemIsEditable)
+        for row in range(table.rowCount()):
+            for column in range(table.columnCount()):
+                self.assertEqual(table.item(row, column).textAlignment(), Qt.AlignmentFlag.AlignCenter)
         for column in (0, 1, 2, 3, 4, 6):
             self.assertFalse(table.item(0, column).flags() & Qt.ItemFlag.ItemIsEditable)
 
@@ -1400,20 +1403,40 @@ class EngineRollbackGuiTests(unittest.TestCase):
             _submit_coalesced_background=Mock(return_value="preview-task"),
             _submit_engine_rollback_apply=Mock(),
         )
-        with patch(
-            "douk_manager.gui.QMessageBox.question",
-            side_effect=(QMessageBox.Yes, QMessageBox.Yes),
-        ) as question:
+        from douk_manager.ui.dialogs.engine_rollback_confirm import EngineRollbackConfirmDialog
+        from PySide6.QtWidgets import QLabel, QTextEdit
+        owner = QWidget()
+        owner.resize(1280, 1000)
+        texts = []
+
+        def confirm(captured_preview, *, unverified=False):
+            dialog = EngineRollbackConfirmDialog(
+                owner, captured_preview,
+                SimpleNamespace(backups=Path("Synthetic/Backups"), updates=Path("Synthetic/Updates")),
+                unverified=unverified,
+            )
+            texts.extend(label.text() for label in dialog.findChildren(QLabel))
+            texts.extend(edit.toPlainText() for edit in dialog.findChildren(QTextEdit))
+            dialog.rollback_button.click()
+            answer = dialog.rollback_requested
+            dialog.deleteLater()
+            return answer
+
+        question = Mock(side_effect=confirm)
+        window._confirm_engine_rollback_dialog = question
+        try:
             MainWindow._apply_engine_rollback(window)
             submitted = window._submit_coalesced_background.call_args
             submitted.kwargs["on_success"](preview)
             submitted.kwargs["on_removed"]()
+        finally:
+            owner.deleteLater()
         self.assertEqual(question.call_count, 2)
         window._submit_engine_rollback_apply.assert_called_once_with(
             point.directory,
             accept_unverified=True,
         )
-        messages = "\n".join(call.args[2] for call in question.call_args_list)
+        messages = "\n".join(texts)
         self.assertIn("正式 Volume 不会被替换", messages)
         self.assertIn("无法核对与已安装版本的一致性", messages)
 

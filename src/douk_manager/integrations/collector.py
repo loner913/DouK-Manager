@@ -21,6 +21,7 @@ from douk_manager.core.locks import LockBusyError, critical_section
 from douk_manager.core.watchlist import WatchlistService
 from douk_manager.core.watchlist_session import ManagerInstanceLease
 from douk_manager.operation import TaskCancelled
+from douk_manager.collector_receipts import ReceiptLog, utc_now
 
 if TYPE_CHECKING:
     from douk_manager.operation import OperationContext
@@ -62,6 +63,19 @@ class CollectorService:
             self.paths.instance_lock_file
         )
         self._owns_instance_lease = instance_lease is None
+        self._receipt_log: ReceiptLog | None = None
+        self.receipt_start_state = "not_started"
+        self.receipt_health_checked_at = ""
+
+    def receipt_binding(self) -> tuple[str, Path] | None:
+        reader = self._receipt_log
+        return (reader.session, reader.path) if reader is not None else None
+
+    def receipt_snapshot(self, *, read: bool = False) -> dict:
+        reader = self._receipt_log
+        if reader is None:
+            return dict(session="", latest=None, problem="")
+        return reader.read() if read else reader.snapshot()
 
     @property
     def running(self) -> bool:
@@ -82,6 +96,9 @@ class CollectorService:
             context.raise_if_cancelled()
         if self.running:
             raise CollectorServiceError("账号采集服务已经在运行。")
+        self._receipt_log = None
+        self.receipt_start_state = "starting"
+        self.receipt_health_checked_at = ""
         if self.process is not None:
             self.process = None
             self._close_log_handle()
@@ -144,6 +161,10 @@ class CollectorService:
         session_nonce = secrets.token_urlsafe(32)
         self._manager_session_nonce = session_nonce
         self._log_handle = log_path.open("a", encoding="utf-8")
+        receipt_session = secrets.token_hex(16)
+        env["DOUK_COLLECTOR_RECEIPT_SESSION"] = receipt_session
+        self._receipt_log = ReceiptLog(log_path, receipt_session,
+                                       root=self.paths.collector_logs, offset=log_path.stat().st_size)
         creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         try:
             self.process = subprocess.Popen(
@@ -156,6 +177,7 @@ class CollectorService:
                 creationflags=creationflags,
             )
         except OSError as exc:
+            self.receipt_start_state = "failed"
             if self._owns_instance_lease:
                 self._instance_lease.release()
             self._close_log_handle()
@@ -168,16 +190,21 @@ class CollectorService:
                 stream.write((session_nonce + "\n").encode("utf-8"))
                 stream.flush()
         except (OSError, ValueError) as exc:
+            self.receipt_start_state = "failed"
             self.stop()
             raise CollectorServiceError("无法建立账号采集管理器会话。") from exc
         try:
             self._wait_until_ready(log_path, context=context)
         except TaskCancelled:
+            self.receipt_start_state = "cancelled"
             self.stop()
             raise
         except Exception:
+            self.receipt_start_state = "failed"
             self.stop()
             raise
+        self.receipt_start_state = "running"
+        self.receipt_health_checked_at = utc_now()
 
     def _wait_until_ready(
         self,
@@ -239,6 +266,8 @@ class CollectorService:
             self._close_log_handle()
             if self._owns_instance_lease:
                 self._instance_lease.release()
+            if self.receipt_start_state == "running":
+                self.receipt_start_state = "stopped"
         if block_error is not None:
             raise CollectorServiceError(
                 "观察写入许可关闭失败；采集服务已停止，请重新执行启动安全检查。"

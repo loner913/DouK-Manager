@@ -1,0 +1,236 @@
+"""C11/C12 present one captured rollback preview; they perform no IO."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import QEvent, Qt
+from PySide6.QtGui import QTextOption
+from PySide6.QtWidgets import (
+    QDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea,
+    QSizePolicy, QTextEdit, QToolButton, QVBoxLayout, QWidget,
+)
+
+from douk_manager.ui.icons import vector_icon
+from douk_manager.ui.theme.theme_manager import ThemeMode
+from douk_manager.ui.theme.tokens import LIGHT_THEME
+
+
+def _label(text, name, parent):
+    label = QLabel(text, parent)
+    label.setObjectName(name)
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    label.setWordWrap(True)
+    label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+    label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+    label.setMinimumWidth(0)
+    return label
+
+
+class EngineRollbackConfirmDialog(QDialog):
+    def __init__(self, parent, preview, paths, *, unverified=False):
+        super().__init__(parent, Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.preview = preview
+        self.unverified = unverified
+        self.rollback_requested = False
+        self.setObjectName("engineRollbackUnverifiedConfirmation" if unverified else "engineRollbackConfirmation")
+        title_text = "确认回退（无清单 · 不建议）" if unverified else "回退下载引擎"
+        self.setWindowTitle(title_text)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setModal(True)
+        self._owner = parent.window()
+        self._theme = getattr(parent, "_modern_theme", None)
+        self._shade = QFrame(self._owner)
+        self._shade.setObjectName("rollbackShade")
+        self._shade.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._shade.setStyleSheet("background:rgba(8,19,33,95);border:none;")
+        self._shade.hide()
+        self.destroyed.connect(self._shade.deleteLater)
+        self._owner.installEventFilter(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        panel = QFrame(self)
+        panel.setObjectName("rollbackPanel")
+        outer.addWidget(panel)
+        root = QVBoxLayout(panel)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        header = QHBoxLayout()
+        header.setContentsMargins(24, 20, 24, 18)
+        header.setSpacing(12)
+        self._mark = _label("", "rollbackMark", panel)
+        self._mark.setFixedSize(36, 36)
+        self._mark.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        header.addWidget(self._mark)
+        title = _label(title_text, "rollbackTitle", panel)
+        title.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        header.addWidget(title, 1)
+        close = QPushButton("×", panel)
+        close.setObjectName("rollbackClose")
+        close.setFixedSize(28, 28)
+        close.setAutoDefault(False)
+        close.setAccessibleName("关闭确认并取消回退")
+        close.clicked.connect(self.reject)
+        header.addWidget(close)
+        root.addLayout(header)
+        self.body_scroll = QScrollArea(panel)
+        self.body_scroll.setObjectName("rollbackScroll")
+        self.body_scroll.setWidgetResizable(True)
+        self.body_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.body_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        content = QWidget(self.body_scroll)
+        content.setObjectName("rollbackContent")
+        body = QVBoxLayout(content)
+        body.setContentsMargins(24, 0, 24, 18)
+        body.setSpacing(12)
+        self.details_button = None
+        self.details = None
+        item = preview.point
+        if unverified:
+            warning_card = QFrame(content)
+            warning_card.setObjectName("rollbackUnverifiedWarning")
+            warning_fields = QVBoxLayout(warning_card)
+            warning_fields.setContentsMargins(16, 14, 16, 14)
+            warning_fields.setSpacing(8)
+            warning_fields.addWidget(_label("不建议回退", "rollbackWarningHeading", warning_card))
+            warning_fields.addWidget(_label("该回退点缺少安装清单，无法核对与已安装版本的一致性。", "rollbackWarningReason", warning_card))
+            body.addWidget(warning_card)
+            self._card(body, content, "程序预检结果", "已确认 main.exe、_internal 存在且 _internal 内不含 Volume。")
+            body.addWidget(_label("回退记录将保存本次实际读取的哈希、大小与来源目录。", "rollbackMuted", content))
+            body.addWidget(_label("仍然回退？（不建议）", "rollbackOutcome", content))
+        else:
+            installation = item.installed_at.isoformat(sep=" ") if item.installed_at else item.stamp
+            self._card(body, content, "将应用 1 个回退点，替换引擎程序",
+                       f"安装时间 / 目录标记：{installation}\n来源：{item.archive_name or '无记录'}")
+            body.addWidget(_label("正式 Volume 不会被替换，也不会回到旧状态。", "rollbackNotice", content))
+            self._card(body, content, "数据备份 · 完整 Volume", "回退前创建完整备份；BeforeEngineRollback 类别保留最近 2 份。")
+            self._card(body, content, "引擎历史 · 被换下的程序", "保存在 EngineSuperseded，不受上述两份数据备份轮换规则影响。")
+            self.details_button = QToolButton(content)
+            self.details_button.setObjectName("rollbackDetailsToggle")
+            self.details_button.setText("核对版本哈希、路径与恢复说明")
+            self.details_button.setCheckable(True)
+            self.details_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            self.details_button.setArrowType(Qt.ArrowType.RightArrow)
+            body.addWidget(self.details_button, 0, Qt.AlignmentFlag.AlignLeft)
+            self.details = QTextEdit(content)
+            self.details.setObjectName("rollbackDetails")
+            self.details.setAccessibleName("完整版本哈希、回退来源及两类独立保存路径")
+            self.details.setReadOnly(True)
+            self.details.setAcceptRichText(False)
+            self.details.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
+            self.details.setWordWrapMode(QTextOption.WrapMode.WrapAnywhere)
+            self.details.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.details.setFixedHeight(168)
+            self.details.setPlainText(
+                f"所选回退点：\n{item.directory}\n\n"
+                f"目标 main.exe SHA-256：\n{item.main_exe_sha256 or '无清单，未核对'}\n\n"
+                f"当前 main.exe SHA-256：\n{preview.current_main_sha256}\n\n"
+                f"预计数据备份分类目录（保留最近 2 份）：\n{paths.backups / 'BeforeEngineRollback'}\n\n"
+                f"预计被换下引擎的保存目录（与数据备份独立）：\n{paths.updates / 'EngineSuperseded'}\n\n"
+                "执行时创建时间戳子目录；本确认框不会提前创建备份。实际路径见成功回执。\n\n"
+                "正式 Volume 保持当前状态，不留在成功后的引擎历史目录中。历史程序可在设置 → 历史引擎回退中选择并预检；"
+                "后续选作回退来源时，其程序文件会被移出原历史点。\n\n"
+                "回退失败时沿用原自动恢复流程，以实际执行结果为准。"
+            )
+            self.details.hide()
+            self.details_button.toggled.connect(self._toggle_details)
+            body.addWidget(self.details)
+        body.addStretch(1)
+        self.body_scroll.setWidget(content)
+        root.addWidget(self.body_scroll, 1)
+        footer = QFrame(panel)
+        footer.setObjectName("rollbackFooter")
+        actions = QHBoxLayout(footer)
+        actions.setContentsMargins(24, 18, 24, 20)
+        actions.setSpacing(12)
+        actions.addStretch(1)
+        self.no_button = QPushButton("取消回退", footer)
+        self.no_button.setObjectName("rollbackNo")
+        self.no_button.setFixedSize(100, 40)
+        self.no_button.setAutoDefault(False)
+        self.no_button.setDefault(True)
+        self.no_button.clicked.connect(self.reject)
+        self.rollback_button = QPushButton("仍应用 1 个回退点（不建议）" if unverified else "应用 1 个回退点", footer)
+        self.rollback_button.setObjectName("rollbackYes")
+        self.rollback_button.setFixedSize(270 if unverified else 190, 40)
+        self.rollback_button.setAutoDefault(False)
+        self.rollback_button.clicked.connect(self._request_rollback)
+        actions.addWidget(self.no_button)
+        actions.addWidget(self.rollback_button)
+        root.addWidget(footer)
+        self._apply_theme()
+        if self._theme is not None:
+            self._theme.theme_changed.connect(self._apply_theme)
+        self._fit_to_owner()
+
+    def _card(self, body, parent, title, text):
+        card = QFrame(parent)
+        card.setObjectName("rollbackCard")
+        fields = QVBoxLayout(card)
+        fields.setContentsMargins(16, 12, 16, 12)
+        fields.setSpacing(6)
+        fields.addWidget(_label(title, "rollbackOutcome", card))
+        fields.addWidget(_label(text, "rollbackMuted", card))
+        body.addWidget(card)
+
+    def _toggle_details(self, expanded):
+        self.details.setVisible(expanded)
+        self.details_button.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
+
+    def _request_rollback(self):
+        self.rollback_requested = True
+        self.accept()
+
+    def _fit_to_owner(self):
+        self.setFixedSize(min(740, max(1, self._owner.width()-48)), min(440 if self.unverified else 660, max(1, self._owner.height()-80)))
+        self.move(self._owner.mapToGlobal(self._owner.rect().center()-self.rect().center()))
+        self._shade.setGeometry(self._owner.rect())
+
+    def eventFilter(self, watched, event):
+        if watched is self._owner and self.isVisible() and event.type() in (QEvent.Type.Resize, QEvent.Type.Move):
+            self._fit_to_owner()
+        return super().eventFilter(watched, event)
+
+    def showEvent(self, event):
+        self._fit_to_owner()
+        self._shade.show()
+        self._shade.raise_()
+        super().showEvent(event)
+        self.no_button.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def hideEvent(self, event):
+        self._shade.hide()
+        super().hideEvent(event)
+
+    def _apply_theme(self, *_args):
+        p = self._theme.palette if self._theme is not None else LIGHT_THEME
+        dark = self._theme is not None and self._theme.mode is ThemeMode.DARK
+        warning = "#F4C76B" if dark else p.warning_fg
+        border = "#D9A441" if dark else "#C97B06"
+        soft = "#342B1C" if dark else "#FFF7E6"
+        self._mark.setPixmap(vector_icon("warning", color=warning, size=22).pixmap(22,22))
+        r = "QDialog#"+self.objectName()
+        self.setStyleSheet(f'''
+{r} {{ background:transparent; }}
+{r} QFrame#rollbackPanel {{ background:{p.surface};border:1px solid {p.border_strong};border-radius:16px; }}
+{r} QLabel {{ font-family:"Microsoft YaHei UI";font-size:13px;color:{p.text_primary};border:none;background:transparent; }}
+{r} QLabel#rollbackTitle {{ font-size:20px;font-weight:700; }}
+{r} QLabel#rollbackMark {{ background:{soft};border-radius:9px; }}
+{r} QLabel#rollbackOutcome {{ font-size:16px;font-weight:600; }}
+{r} QLabel#rollbackMuted {{ color:{p.text_secondary}; }}
+{r} QFrame#rollbackCard {{ background:{p.surface_alt};border:1px solid {p.border};border-radius:10px; }}
+{r} QLabel#rollbackNotice {{ color:{warning};background:{soft};border:1px solid {border};border-radius:6px;padding:10px 12px; }}
+{r} QScrollArea#rollbackScroll,{r} QWidget#rollbackContent {{ background:{p.surface};border:none; }}
+{r} QToolButton#rollbackDetailsToggle {{ border:none;color:{p.primary_fg};background:transparent;font-family:"Microsoft YaHei UI";font-size:13px;padding:2px 0; }}
+{r} QTextEdit#rollbackDetails {{ font-family:"Microsoft YaHei UI";font-size:13px;color:{p.text_secondary};background:{p.surface_alt};border:1px solid {p.border};border-radius:6px;padding:6px;selection-background-color:{p.primary_selection}; }}
+{r} QFrame#rollbackFooter {{ background:{p.surface};border-top:1px solid {p.border};border-bottom-left-radius:16px;border-bottom-right-radius:16px; }}
+{r} QPushButton {{ font-family:"Microsoft YaHei UI";font-size:13px;border-radius:8px;padding:0 12px;min-height:0; }}
+{r} QPushButton#rollbackClose {{ background:transparent;border:none;color:{p.text_muted};font-size:22px;padding:0; }}
+{r} QPushButton#rollbackNo {{ background:{p.surface};color:{p.text_primary};border:2px solid {p.border_strong};min-height:36px;max-height:36px; }}
+{r} QPushButton#rollbackNo:focus {{ border-color:{p.primary}; }}
+{r} QPushButton#rollbackYes {{ background:{p.surface};color:{warning};border:2px solid {border};min-height:36px;max-height:36px;font-weight:600; }}
+{r} QPushButton#rollbackYes:hover {{ background:{soft}; }}
+''' + (f'''
+{r} QFrame#rollbackUnverifiedWarning {{ background:{soft};border:2px solid {border};border-radius:10px; }}
+{r} QLabel#rollbackWarningHeading {{ font-size:20px;font-weight:700;color:{warning}; }}
+{r} QLabel#rollbackWarningReason {{ font-size:14px;font-weight:600;color:{warning}; }}
+''' if self.unverified else ""))

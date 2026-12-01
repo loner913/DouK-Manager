@@ -16,6 +16,7 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
 
 from douk_manager import app as app_module
+from douk_manager.config import AppConfig
 from douk_manager.background import TaskFailure, TaskRejectedError, TaskState
 from douk_manager.core.engine import ProcessProbe, ProcessProbeState
 from douk_manager.gui import MainWindow
@@ -65,6 +66,14 @@ class StartupGuiTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def _window(self, root: Path) -> MainWindow:
+        (root / "Data").mkdir(parents=True, exist_ok=True)
+        AppConfig(
+            engine_exe=str(root / "Engine" / "main.exe"),
+            video_root=str(root / "Video"),
+            index_root=str(root / "Index"),
+            old_screenshot_dir=str(root / "Old"),
+            collector_token="SYNTHETIC_ONLY",
+        ).save(root / "Data" / "app_config.json")
         self._home_patch = patch.dict(os.environ, {"DOUK_MANAGER_HOME": str(root)})
         self._home_patch.start()
         window = MainWindow()
@@ -170,6 +179,39 @@ class StartupGuiTests(unittest.TestCase):
             self.assertEqual(window.status_labels["volume"].text(), "正常")
             self.assertIn("有效URL 4", window.account_summary.text())
             self.assertTrue(any(widget.isEnabled() for widget in window._dangerous_widgets))
+            self._dispose_window(window)
+
+    def test_missing_startup_counts_render_unknown_without_changing_ready_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            window = self._window(Path(directory))
+            self.assertTrue(window.controller.begin_startup_check(1))
+            result = make_result(1)
+            result.health.pop("master_positions")
+            result.health.pop("master_valid_urls")
+            result.health["master_error"] = "synthetic read failure"
+
+            window.apply_startup_result(result)
+
+            self.assertEqual(window.account_summary.text(), "位置 未知；有效URL 未知")
+            self.assertIs(window.controller.startup_state, StartupState.READY)
+            self.assertTrue(any(widget.isEnabled() for widget in window._dangerous_widgets))
+            self._dispose_window(window)
+
+    def test_health_counts_distinguish_zero_and_invalid_or_missing_values(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            window = self._window(Path(directory))
+            for counts, expected in (
+                ({"master_positions": 0, "master_valid_urls": 0}, "位置 0；有效URL 0"),
+                ({"master_positions": 4, "master_valid_urls": 2}, "位置 4；有效URL 2"),
+                ({"master_positions": None}, "位置 未知；有效URL 未知"),
+                ({"master_positions": -1, "master_valid_urls": False}, "位置 未知；有效URL 未知"),
+            ):
+                with self.subTest(counts=counts):
+                    health = make_health()
+                    health.pop("master_positions")
+                    health.pop("master_valid_urls")
+                    window._render_health_snapshot({**health, **counts})
+                    self.assertEqual(window.account_summary.text(), expected)
             self._dispose_window(window)
 
     def test_result_scan_waits_until_startup_result_is_applied(self) -> None:
@@ -498,7 +540,7 @@ class StartupGuiTests(unittest.TestCase):
                 window._submit_background = Mock(return_value="restore-task")
 
                 with patch.object(
-                    QMessageBox, "question", return_value=QMessageBox.Yes
+                    window, "_confirm_startup_restore", return_value=True
                 ):
                     window._restore_startup_snapshot()
 
@@ -549,7 +591,7 @@ class StartupGuiTests(unittest.TestCase):
                 )
                 window._submit_background = Mock()
                 with patch.object(
-                    QMessageBox, "question", return_value=QMessageBox.No
+                    window, "_confirm_startup_restore", return_value=False
                 ):
                     window._restore_startup_snapshot()
                 window._submit_background.assert_not_called()

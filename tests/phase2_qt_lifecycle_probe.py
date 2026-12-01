@@ -244,9 +244,7 @@ def required_main_window_calls(window: MainWindow, entry: str) -> None:
     elif entry == "collector_migration":
         window._migrate_collector()
     elif entry == "manual_backup":
-        with patch(
-            "douk_manager.gui.QMessageBox.question", return_value=QMessageBox.Yes
-        ):
+        with patch.object(window, "_confirm_manual_backup_dialog", return_value=True):
             window._manual_backup()
     elif entry == "index_self_test":
         window._cleanup_index_self_test()

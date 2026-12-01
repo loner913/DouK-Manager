@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import inspect
+import io
+import tokenize
 import os
 import threading
 import unittest
@@ -35,17 +37,29 @@ else:
     from PySide6.QtWidgets import QApplication, QListWidgetItem, QMainWindow
 
 
+def _construction_source_view(source: str) -> str:
+    """Normalize only the relocated builder's owner parameter for existing checks."""
+    tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+    return tokenize.untokenize(
+        token._replace(string="self")
+        if token.type == tokenize.NAME and token.string == "owner"
+        and (index == 0 or tokens[index - 1].string != ".") else token
+        for index, token in enumerate(tokens)
+    )
+
+
 class QueueInteractionSourceTests(unittest.TestCase):
     @staticmethod
     def _gui_source() -> str:
-        return (
-            Path(__file__).parents[1] / "src" / "douk_manager" / "gui.py"
-        ).read_text(encoding="utf-8")
+        root = Path(__file__).parents[1] / "src" / "douk_manager"
+        pages = root / "ui" / "pages"
+        return (root / "gui.py").read_text(encoding="utf-8") + "\n" + "\n".join(
+            _construction_source_view((pages / name).read_text(encoding="utf-8"))
+            for name in ("account_task_page.py", "queue_page.py", "download_results_page.py")
+        )
 
     def test_drag_drop_is_removed_even_without_gui_dependencies(self) -> None:
-        source = (
-            Path(__file__).parents[1] / "src" / "douk_manager" / "gui.py"
-        ).read_text(encoding="utf-8")
+        source = self._gui_source()
 
         self.assertNotIn("class ReorderableTaskList", source)
         self.assertNotIn("DragDropMode.InternalMove", source)
@@ -250,7 +264,7 @@ class ActionWorkerTests(unittest.TestCase):
         self.assertEqual(str(worker.error), "expected failure")
 
     def test_queue_tab_disables_drag_and_exposes_safe_move_controls(self) -> None:
-        queue_source = inspect.getsource(MainWindow._queue_tab)
+        queue_source = _construction_source_view(inspect.getsource(gui_module.build_queue_page))
         move_source = inspect.getsource(MainWindow._move_highlighted_task)
         move_action_source = inspect.getsource(
             MainWindow._move_highlighted_task_by_action

@@ -14,6 +14,38 @@ DEFAULT_WINDOW_SIZE = QSize(1260, 820)
 DEFAULT_WINDOW_FRACTION = 0.9
 DEFAULT_MINIMUM_SIZE = QSize(1080, 700)
 WINDOW_SCREEN_MARGIN = 16
+SEARCH_LOG_DESTINATION_KEY = "ui/search/unified_log_destination"
+SEARCH_LOG_RESTORE_WARNING = "上次选择无法恢复，已按首次使用的默认方式勾选。"
+ENGINE_UPDATE_DETAILS_KEY = "ui/confirmations/engine_update/details_expanded"
+ENGINE_UPDATE_DETAILS_RESTORE_WARNING = "上次详情状态无法恢复，已默认收起。"
+REDUCED_MOTION_KEY = "ui/accessibility/reduce_motion"
+REDUCED_MOTION_RESTORE_WARNING = "上次动效偏好无法恢复，已使用默认设置。"
+QUEUE_RESULT_VIEW_KEY = "ui/queue/keep_console_after_download"
+QUEUE_RESULT_VIEW_RESTORE_WARNING = "上次结果查看选择无法恢复，已默认勾选保留黑框。"
+
+
+@dataclass(frozen=True)
+class QueueResultViewLoad:
+    checked: bool = True
+    warning: str = ""
+
+
+@dataclass(frozen=True)
+class ReducedMotionLoad:
+    enabled: bool = False
+    warning: str = ""
+
+
+@dataclass(frozen=True)
+class EngineUpdateDetailsLoad:
+    expanded: bool = False
+    warning: str = ""
+
+
+@dataclass(frozen=True)
+class SearchLogPreferenceLoad:
+    checked: bool = True
+    warning: str = ""
 
 
 @dataclass(frozen=True)
@@ -70,6 +102,90 @@ class WindowStateStore:
         self._settings.sync()
         return self._settings.status() == QSettings.Status.NoError
 
+    def load_search_log_destination(self) -> SearchLogPreferenceLoad:
+        """Read only: absent is normal, invalid/error is warned, false is valid."""
+        try:
+            if self._settings.status() != QSettings.Status.NoError:
+                return SearchLogPreferenceLoad(True, SEARCH_LOG_RESTORE_WARNING)
+            present = self._settings.contains(SEARCH_LOG_DESTINATION_KEY)
+            value = self._settings.value(SEARCH_LOG_DESTINATION_KEY) if present else None
+            if self._settings.status() != QSettings.Status.NoError:
+                return SearchLogPreferenceLoad(True, SEARCH_LOG_RESTORE_WARNING)
+            if not present:
+                return SearchLogPreferenceLoad()
+            checked = _as_bool(value)
+            if checked is None:
+                return SearchLogPreferenceLoad(True, SEARCH_LOG_RESTORE_WARNING)
+            return SearchLogPreferenceLoad(checked)
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return SearchLogPreferenceLoad(True, SEARCH_LOG_RESTORE_WARNING)
+
+    def save_search_log_destination(self, checked: bool) -> bool:
+        """User-initiated UI-only write; never touch downloader configuration."""
+        if not isinstance(checked, bool):
+            return False
+        try:
+            self._settings.setValue(SEARCH_LOG_DESTINATION_KEY, checked)
+            self._settings.sync()
+            return self._settings.status() == QSettings.Status.NoError
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return False
+
+    def load_queue_result_view(self) -> QueueResultViewLoad:
+        """Restore a UI preference without writing or repairing its record."""
+        try:
+            if self._settings.status() != QSettings.Status.NoError:
+                return QueueResultViewLoad(True, QUEUE_RESULT_VIEW_RESTORE_WARNING)
+            present = self._settings.contains(QUEUE_RESULT_VIEW_KEY)
+            value = self._settings.value(QUEUE_RESULT_VIEW_KEY) if present else None
+            if self._settings.status() != QSettings.Status.NoError:
+                return QueueResultViewLoad(True, QUEUE_RESULT_VIEW_RESTORE_WARNING)
+            if not present:
+                return QueueResultViewLoad()
+            checked = _as_bool(value)
+            return (QueueResultViewLoad(checked) if checked is not None else
+                    QueueResultViewLoad(True, QUEUE_RESULT_VIEW_RESTORE_WARNING))
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return QueueResultViewLoad(True, QUEUE_RESULT_VIEW_RESTORE_WARNING)
+
+    def save_queue_result_view(self, checked: bool) -> bool:
+        if not isinstance(checked, bool):
+            return False
+        try:
+            self._settings.setValue(QUEUE_RESULT_VIEW_KEY, checked)
+            self._settings.sync()
+            return self._settings.status() == QSettings.Status.NoError
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return False
+
+    def load_engine_update_details(self) -> EngineUpdateDetailsLoad:
+        """Read the display preference without creating or repairing a record."""
+        try:
+            if self._settings.status() != QSettings.Status.NoError:
+                return EngineUpdateDetailsLoad(False, ENGINE_UPDATE_DETAILS_RESTORE_WARNING)
+            present = self._settings.contains(ENGINE_UPDATE_DETAILS_KEY)
+            value = self._settings.value(ENGINE_UPDATE_DETAILS_KEY) if present else None
+            if self._settings.status() != QSettings.Status.NoError:
+                return EngineUpdateDetailsLoad(False, ENGINE_UPDATE_DETAILS_RESTORE_WARNING)
+            if not present:
+                return EngineUpdateDetailsLoad()
+            expanded = _as_bool(value)
+            if expanded is None:
+                return EngineUpdateDetailsLoad(False, ENGINE_UPDATE_DETAILS_RESTORE_WARNING)
+            return EngineUpdateDetailsLoad(expanded)
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return EngineUpdateDetailsLoad(False, ENGINE_UPDATE_DETAILS_RESTORE_WARNING)
+
+    def save_engine_update_details(self, expanded: bool) -> bool:
+        if not isinstance(expanded, bool):
+            return False
+        try:
+            self._settings.setValue(ENGINE_UPDATE_DETAILS_KEY, expanded)
+            self._settings.sync()
+            return self._settings.status() == QSettings.Status.NoError
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return False
+
     def load(self) -> WindowGeometryState | None:
         try:
             version = _as_int(self._settings.value("state/version"))
@@ -88,6 +204,34 @@ class WindowStateStore:
         except (OverflowError, TypeError, ValueError):
             return None
 
+    def load_reduced_motion(self) -> ReducedMotionLoad:
+        """Read a display preference without creating or repairing its record."""
+        try:
+            if self._settings.status() != QSettings.Status.NoError:
+                return ReducedMotionLoad(False, REDUCED_MOTION_RESTORE_WARNING)
+            present = self._settings.contains(REDUCED_MOTION_KEY)
+            value = self._settings.value(REDUCED_MOTION_KEY) if present else None
+            if self._settings.status() != QSettings.Status.NoError:
+                return ReducedMotionLoad(False, REDUCED_MOTION_RESTORE_WARNING)
+            if not present:
+                return ReducedMotionLoad()
+            enabled = _as_bool(value)
+            if enabled is None:
+                return ReducedMotionLoad(False, REDUCED_MOTION_RESTORE_WARNING)
+            return ReducedMotionLoad(enabled)
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return ReducedMotionLoad(False, REDUCED_MOTION_RESTORE_WARNING)
+
+    def save_reduced_motion(self, enabled: bool) -> bool:
+        if not isinstance(enabled, bool):
+            return False
+        try:
+            self._settings.setValue(REDUCED_MOTION_KEY, enabled)
+            self._settings.sync()
+            return self._settings.status() == QSettings.Status.NoError
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return False
+
     def save(self, state: WindowGeometryState) -> bool:
         geometry = state.normal_geometry
         if geometry.width() <= 0 or geometry.height() <= 0:
@@ -100,6 +244,79 @@ class WindowStateStore:
         self._settings.setValue("main_window/maximized", state.maximized)
         self._settings.sync()
         return self._settings.status() == QSettings.Status.NoError
+
+
+class SearchLogPreference:
+    """One per main window; keep the visible session choice even on save failure."""
+
+    def __init__(self, store: WindowStateStore | None = None) -> None:
+        self.store = store
+        loaded = store.load_search_log_destination() if store is not None else SearchLogPreferenceLoad()
+        self.checked = loaded.checked
+        self.warning = loaded.warning
+
+    def set_checked(self, checked: bool) -> bool:
+        self.checked = bool(checked)
+        saved = self.store is not None and self.store.save_search_log_destination(self.checked)
+        mode = "勾选" if self.checked else "未勾选"
+        self.warning = "" if saved else (
+            f"本次选择未能保存。当前仍按{mode}方式跳转；重启后可能恢复上次选择或默认勾选。"
+        )
+        return saved
+
+
+class QueueResultViewPreference:
+    """A session choice remains effective even if the UI-only save fails."""
+
+    def __init__(self, store: WindowStateStore | None = None) -> None:
+        self.store = store
+        loaded = store.load_queue_result_view() if store is not None else QueueResultViewLoad()
+        self.checked = loaded.checked
+        self.warning = loaded.warning
+
+    def set_checked(self, checked: bool) -> bool:
+        self.checked = bool(checked)
+        saved = self.store is not None and self.store.save_queue_result_view(self.checked)
+        mode = "勾选" if self.checked else "未勾选"
+        self.warning = "" if saved else (
+            f"结果查看选择未能保存，当前仍为{mode}；重启后可能恢复上次选择或默认勾选。"
+        )
+        return saved
+
+
+class EngineUpdateDetailsPreference:
+    """Remember visibility only; retain the session choice if saving fails."""
+
+    def __init__(self, store: WindowStateStore | None = None) -> None:
+        self.store = store
+        loaded = store.load_engine_update_details() if store is not None else EngineUpdateDetailsLoad()
+        self.expanded = loaded.expanded
+        self.warning = loaded.warning
+
+    def set_expanded(self, expanded: bool) -> bool:
+        self.expanded = bool(expanded)
+        saved = self.store is not None and self.store.save_engine_update_details(self.expanded)
+        mode = "展开" if self.expanded else "收起"
+        self.warning = "" if saved else (
+            f"详情状态未能保存。当前保持{mode}；重启后可能恢复上次状态或默认收起。"
+        )
+        return saved
+
+
+class ReducedMotionPreference:
+    """Keep the current session's choice even when its UI-only save fails."""
+
+    def __init__(self, store: WindowStateStore | None = None) -> None:
+        self.store = store
+        loaded = store.load_reduced_motion() if store is not None else ReducedMotionLoad()
+        self.enabled = loaded.enabled
+        self.warning = loaded.warning
+
+    def set_enabled(self, enabled: bool) -> bool:
+        self.enabled = bool(enabled)
+        saved = self.store is not None and self.store.save_reduced_motion(self.enabled)
+        self.warning = "" if saved else "本次已生效，但偏好未保存；下次启动可能恢复默认。"
+        return saved
 
 
 def safe_window_placement(

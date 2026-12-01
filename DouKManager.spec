@@ -40,6 +40,7 @@ exe = EXE(
     [],
     exclude_binaries=True,
     name="DouKManager",
+    icon=str(root / "resources" / "icons" / "manager.ico"),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

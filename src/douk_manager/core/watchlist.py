@@ -904,6 +904,7 @@ class WatchlistService:
         w_id: int,
         *,
         expected_revision: int,
+        archive_note: str | None = None,
         locked: bool = False,
     ) -> WatchlistSnapshot:
         with self._lock(locked):
@@ -913,6 +914,9 @@ class WatchlistService:
             record = self._find_record(document, w_id)
             if record["state"] != "watching":
                 raise WatchlistError("STATE_CONFLICT", "当前观察记录不允许归档。")
+            history_note = record["note"] if archive_note is None else _string(
+                archive_note, name="archive_note", max_length=4000
+            ).strip()
             now = utc_now()
             record["state"] = "archived"
             record["archived_at"] = now
@@ -923,7 +927,7 @@ class WatchlistService:
                     "reviewed_at": now,
                     "action": "archive",
                     "reasons": list(record["reasons"]),
-                    "note": record["note"],
+                    "note": history_note,
                     "next_review_at": None,
                 }
             )

@@ -6,7 +6,7 @@ import traceback
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields, is_dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timezone
 from enum import Enum
 from pathlib import Path
 from types import TracebackType
@@ -14,10 +14,15 @@ from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QObject, QThread, Signal, Slot
 
+from .activity_state import ActivitySnapshot, HistoryRecord, ProgressSnapshot, TaskEntry
 from .operation import TaskCancelled
 
 if TYPE_CHECKING:
     from .operation import OperationContext, OperationProgress
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 class TaskState(Enum):
@@ -208,6 +213,9 @@ class TaskRecord:
     terminal_seen: bool = False
     thread_finished_seen: bool = False
     payload: Any = None
+    started_at: datetime = field(default_factory=_utc_now)
+    finished_at: datetime | None = None
+    activity_progress: ProgressSnapshot | None = None
 
     def accept_terminal(self, outcome: TaskState, payload: Any) -> bool:
         if self.terminal_seen:
@@ -221,6 +229,7 @@ class TaskRecord:
         self.terminal_seen = True
         self.state = outcome
         self.payload = payload
+        self.finished_at = _utc_now()
         return True
 
     def observe_thread_finished(self) -> bool:
@@ -244,6 +253,7 @@ class BackgroundTaskCoordinator(QObject):
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._records: dict[str, TaskRecord] = {}
+        self._activity_history: dict[tuple[str, int], HistoryRecord] = {}
         self._closing = False
         self._idle_emitted = True
 
@@ -253,6 +263,61 @@ class BackgroundTaskCoordinator(QObject):
 
     def has_active_tasks(self) -> bool:
         return bool(self._records)
+
+    def activity_snapshot(self) -> ActivitySnapshot:
+        """Read on the coordinator thread; cancellation remains advisory.
+
+        A caller must still use request_cancel(), which rechecks the original
+        critical-phase arbitration. No live record, token or result is exposed.
+        """
+        entries = []
+        for record in tuple(self._records.values()):
+            if record.state is TaskState.QUEUED:
+                continue
+            context = record.operation_context
+            can_cancel = (
+                record.state is TaskState.RUNNING
+                and not record.terminal_seen
+                and record.spec.cancellable
+                and not record.spec.critical_write_started
+                and not record.token.is_cancelled()
+                and (
+                    context is None
+                    or not (
+                        context.cancel_requested
+                        or context.critical_to_completion
+                        or context.terminal_sealed
+                    )
+                )
+            )
+            entries.append(TaskEntry(
+                task_id=record.task_id,
+                generation=record.generation,
+                kind=record.spec.task_type,
+                title=record.spec.display_name,
+                state=record.state.value,
+                resource_keys=tuple(sorted(record.spec.resource_keys)),
+                started_at=record.started_at,
+                progress=record.activity_progress,
+                can_cancel=can_cancel,
+            ))
+        return ActivitySnapshot(
+            tuple(entries), tuple(reversed(self._activity_history.values())), self._closing,
+        )
+
+    def _remember_activity_terminal(self, record: TaskRecord) -> None:
+        key = (record.task_id, record.generation)
+        if not record.terminal_seen or key in self._activity_history:
+            return
+        self._activity_history[key] = HistoryRecord(
+            task_id=record.task_id,
+            generation=record.generation,
+            kind=record.spec.task_type,
+            action=record.spec.display_name,
+            result=record.state.value,
+            started_at=record.started_at,
+            finished_at=record.finished_at or _utc_now(),
+        )
 
     def _validate_start(self, spec: TaskSpec) -> None:
         if self._closing and not (
@@ -366,6 +431,9 @@ class BackgroundTaskCoordinator(QObject):
         except TypeError as exc:
             self.internal_error.emit(f"invalid task progress for {task_id}: {exc}")
             return
+        snapshot = ProgressSnapshot.from_progress(progress)
+        if snapshot is not None:
+            record.activity_progress = snapshot
         self.task_progress.emit(task_id, generation, progress)
 
     @Slot(str, int, object, object)
@@ -410,6 +478,7 @@ class BackgroundTaskCoordinator(QObject):
             generation = record.generation
         if not record.accept_terminal(outcome, payload):
             return
+        self._remember_activity_terminal(record)
         self.task_settled.emit(task_id, generation, outcome, payload)
         if record.thread is not None and not record.thread_finished_seen:
             record.thread.quit()
@@ -437,6 +506,7 @@ class BackgroundTaskCoordinator(QObject):
                 traceback_text="",
             )
             record.accept_terminal(TaskState.FAILED, failure)
+            self._remember_activity_terminal(record)
             self.internal_error.emit(details)
         self._maybe_remove(record)
 
@@ -445,6 +515,7 @@ class BackgroundTaskCoordinator(QObject):
             return
         if self._records.get(record.task_id) is not record:
             return
+        self._remember_activity_terminal(record)
         del self._records[record.task_id]
         self.task_removed.emit(record.task_id)
         if not self._records and not self._idle_emitted:
