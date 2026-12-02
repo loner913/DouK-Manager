@@ -5137,6 +5137,8 @@ class MainWindow(QMainWindow):
             phase = 4 if reason == "已完成" else 3 if state.scope is not None else -1
             status, current = reason, "下载队列执行结束"
             description = "后续处理未启用，已跳过。" if state.disabled else "各步骤结果见下方。"
+            if reason == "中断待核对":
+                phase, current, description = -1, "中断收尾待核对", "已保留原队列和中断记录。"
         if getattr(self, "queue_active", False) and not reason:
             phase, status = 0, "下载中"
             current = "当前模板：" + (Path(str(getattr(run, "task_template", "") or "当前 settings.json")).name if run else "等待下一模板")
@@ -5662,14 +5664,19 @@ class MainWindow(QMainWindow):
             except OSError:
                 pass
 
-    def _finish_run_after_summary(self, run, assessment) -> None:
+    def _handle_interrupted_run_exit(self, run, assessment) -> bool:
         service = getattr(self.controller, "interrupted_queue", None)
-        if service is not None:
+        if getattr(service, "blocking", False):
             mode = service.completion_mode(run, assessment)
             if mode is not None:
                 if mode == "archive":
                     MainWindow._archive_queue_interruption(self, assessment.normal_exit)
-                return
+                return True
+        return False
+
+    def _finish_run_after_summary(self, run, assessment) -> None:
+        if MainWindow._handle_interrupted_run_exit(self, run, assessment):
+            return
         if getattr(run, "_download_summary_business_finalized", False):
             return
         run._download_summary_business_finalized = True
@@ -5690,6 +5697,7 @@ class MainWindow(QMainWindow):
                 self.queue_summaries_reliable and summary.reliable
             )
         self._record_task_elapsed(run, "已完成")
+        service = getattr(self.controller, "interrupted_queue", None)
         if service is not None:
             service.complete_template(run)
         self._run_post_actions_background("batch", run)
@@ -6524,6 +6532,8 @@ class MainWindow(QMainWindow):
         return True
 
     def _finish_stopped_queue(self, run, reason: str) -> None:
+        if run is not None and MainWindow._handle_interrupted_run_exit(self, run, assess_process_exit(None)):
+            return
         if MainWindow._submit_resume_exit_restore(self, run, reason=reason):
             return
         if reason == "已取消":
@@ -6717,6 +6727,8 @@ class MainWindow(QMainWindow):
         if getattr(self.controller, "startup_state", None) is not StartupState.READY:
             return False, "启动检查未通过或正在关闭，只能查看允许的历史。"
         service = getattr(self.controller, "interrupted_queue", None)
+        if getattr(service, "phase", None) == "REVIEW_REQUIRED" and service.blocking:
+            return False, "中断状态待核对，原队列和中断记录已保留。"
         if (getattr(self, "queue_active", False) or getattr(self.controller, "_download_lifecycle_active", False)
                 or (service is not None and service.blocking) or MainWindow._download_summary_is_active(self)
                 or getattr(self, "_download_post_bindings", {}) or getattr(self, "_resume_preparation_active", False)):
@@ -6936,53 +6948,68 @@ class MainWindow(QMainWindow):
 
     def _archive_queue_interruption(self, normally_finished=False) -> None:
         service = self.controller.interrupted_queue
-        if service.archive_started:
+        operation_id = service.operation_id
+        if service.archive_started or getattr(self, "_interruption_save_operation", None) == operation_id:
             return
         service.archive_started = True
-        operation_id = service.operation_id
         MainWindow._submit_interruption_stage(self, "archive", lambda context:
             self.controller.finalize_queue_interruption(operation_id, normally_finished))
 
     def _submit_interruption_stage(self, stage, execute) -> None:
         service = self.controller.interrupted_queue
         operation_id = service.operation_id
+        if stage == "save":
+            self._interruption_save_operation = operation_id
         outcome = {"success": False, "removed": False}
+
         def succeeded(payload):
             outcome["success"] = True
+
         def removed():
             # Coordinator calls on_removed only after worker/thread completion.
-            if outcome["removed"] or operation_id != service.operation_id:
+            if outcome["removed"]:
                 return
             outcome["removed"] = True
-            if not outcome["success"]:
-                self._append_info(self.queue_output, "中断保存或停止待核对；原有材料保留。")
-                if service.phase == "RUNNING":
-                    deferred = service.take_deferred()
-                    if deferred is not None:
-                        self._finish_run_after_summary(*deferred)
-                elif stage == "archive" and service.stopped and not service.activation.pending():
-                    # Stop is proven but evidence is not ready. Quarantine the
-                    # old queue instead of letting a late poll advance it.
-                    self.queue_pending.clear()
-                    self.queue_current = None
-                    self.queue_active = False
-                    self.queue_paused = False
-                    self._release_download_lifecycle()
+            if stage == "save" and getattr(self, "_interruption_save_operation", None) == operation_id:
+                self._interruption_save_operation = None
+            if operation_id != service.operation_id or self.controller.interrupted_queue is not service:
                 return
             if stage == "save":
+                if not outcome["success"]:
+                    self._append_info(self.queue_output, "中断保存或停止待核对；原有材料保留。")
                 deferred = service.take_deferred()
-                if service.context.run is None and service.stopped:
+                if outcome["success"] and service.context.run is None and service.stopped:
                     MainWindow._archive_queue_interruption(self)
                 elif deferred is not None:
                     self._finish_run_after_summary(*deferred)
+                return
+
+            run = self.queue_current
+            if outcome["success"]:
+                reason = "已完成" if service.phase == "ORIGINAL_FINISHED" else "已中断"
+                if run is not None:
+                    self._cleanup_completion_marker(run)
             else:
-                self.queue_pending.clear()
-                self.queue_current = None
-                self.queue_active = False
-                self.queue_paused = False
-                self._release_download_lifecycle()
-                self._append_info(self.queue_output, "原队列已保存；请从所选快照预览继续。")
-        spec = TaskSpec(task_type="queue_interruption", display_name="保存中断队列",
+                reason = "中断待核对"
+                message = ("尚未确认下载进程已停止，已保留原队列和中断记录。"
+                           if not service.stopped else "中断位置未能归档，已保留原队列和中断记录。")
+                self._append_info(self.queue_output, message)
+            if service.stopped or (run is not None and not getattr(run, "running", True)):
+                self._record_task_elapsed(run, reason)
+                self._record_queue_elapsed(reason)
+            if not service.stopped or service.activation.pending():
+                return
+            # Once stopped, retire the old queue even if evidence still needs review.
+            self.queue_pending.clear()
+            self.queue_current = None
+            self.queue_active = False
+            self.queue_paused = False
+            self._release_download_lifecycle()
+            if outcome["success"]:
+                message = ("原队列已执行结束，已保存记录。" if reason == "已完成"
+                           else "原队列已保存；请从所选快照预览继续。")
+                self._append_info(self.queue_output, message)
+        spec = TaskSpec(task_type="queue_interruption", display_name="保存中断队列" if stage == "save" else "归档中断位置",
             resource_keys=frozenset({"interrupted_snapshots"}),
             deduplicate_key=f"interruption:{operation_id}:{stage}", cancellable=False,
             close_policy=ClosePolicy.WAIT, refresh_targets=("runtime_status",))
@@ -8138,11 +8165,14 @@ class MainWindow(QMainWindow):
         if MainWindow._download_run_blocks_close(
             self
         ) or MainWindow._download_summary_is_active(self):
-            standard_message.information(
-                self,
-                "下载任务尚未汇总完成",
-                "请等待当前下载任务结束并完成账号结果汇总后再关闭管理器。",
-            )
+            service = getattr(self.controller, "interrupted_queue", None)
+            if getattr(service, "phase", None) == "REVIEW_REQUIRED" and service.blocking:
+                title = "中断状态待核对"
+                message = "尚未确认下载进程已停止，已保留原队列和中断记录。"
+            else:
+                title = "下载任务尚未汇总完成"
+                message = "请等待当前下载任务结束并完成账号结果汇总后再关闭管理器。"
+            standard_message.information(self, title, message)
             event.ignore()
             return
         current_engine = getattr(getattr(self.controller, "engine", None), "current", None)

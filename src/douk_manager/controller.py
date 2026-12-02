@@ -24,6 +24,7 @@ from douk_manager.core.engine import (
     MONITOR_RUN_COMMAND,
     EngineRun,
     EngineService,
+    ProcessProbeState,
 )
 from douk_manager.core.engine_update import (
     EnginePackagePreview,
@@ -1254,10 +1255,16 @@ class ManagerController:
     def finalize_queue_interruption(self, operation_id, normally_finished=False):
         service = self.interrupted_queue
         run = service.context.run
-        stopped = run is None or self.engine.snapshot_run_stopped(run)
+        stopped = run is None
         try:
             if run is not None:
-                self.restore_resume_settings(run)
+                probe = self.engine.confirm_snapshot_stop(run)
+                stopped = probe.state is ProcessProbeState.SAFE
+                if stopped:
+                    self.restore_resume_settings(run)
+                else:
+                    self.logger.warning("中断后未确认下载进程已停止（%s）：%s",
+                                        probe.state.value, probe.details)
             result = service.finalize(operation_id, stopped=stopped, normally_finished=normally_finished)
             if run is not None and self.engine.current is run:
                 self.engine.current = None

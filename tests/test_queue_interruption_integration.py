@@ -15,14 +15,15 @@ from test_interrupted_evidence import summary
 from test_interrupted_queue import uid
 from douk_manager.background import TaskRejectedError
 from douk_manager.config import AppConfig
-from douk_manager.core.download_summary import DownloadSummary, LocatedNativeLogs
+from douk_manager.core.download_summary import DownloadSummary, LocatedNativeLogs, freeze_planned_accounts
 from douk_manager.core.engine import EngineRun, ProcessProbe, ProcessProbeState
 from douk_manager.core.json_store import write_json_atomic
 from douk_manager.core.locks import critical_section
 from douk_manager.core.resume_activation import ResumeActivation
 from douk_manager.startup import StartupState
+from douk_manager.ui.shell.main_window import ModernMainWindow
 from douk_manager.ui_state import WindowStateStore
-from PySide6.QtCore import QSettings, QTimer
+from PySide6.QtCore import QSettings, Qt, QTimer
 from PySide6.QtWidgets import QApplication
 from tests.helpers import make_test_paths
 
@@ -208,6 +209,28 @@ class QueueInterruptionIntegrationTests(C2Fixture):
         self.assertEqual(service.phase, "RUNNING")
         self.assertFalse(service.blocking)
 
+    def test_summary_does_not_start_archive_until_save_worker_is_removed(self):
+        service = QueueInterruptionService(self.store, self.activation)
+        service.bind(self.snapshot.templates)
+        run = NS(running=False)
+        service.bind_run(run, self.snapshot.templates[0].configuration(), "generation")
+        operation_id = uid(890)
+        service.begin_capture(operation_id, "generation", Mock())
+        submit = Mock(side_effect=["save-job", "archive-job"])
+        owner = NS(controller=NS(interrupted_queue=service), queue_output=object(),
+                   _submit_background=submit)
+        owner._finish_run_after_summary = lambda *args: MainWindow._finish_run_after_summary(owner, *args)
+        MainWindow._submit_interruption_stage(owner, "save", Mock())
+        save = submit.call_args.kwargs
+        saved = service.save_and_request_stop(operation_id, lambda _: True)
+        save["on_success"](saved)
+        MainWindow._finish_run_after_summary(owner, run, NS(normal_exit=False))
+        submit.assert_called_once()
+        save["on_removed"]()
+        save["on_removed"]()
+        self.assertEqual(submit.call_count, 2)
+        self.assertTrue(service.archive_started)
+
     def test_resume_has_safe_write_gate_and_owns_lease_after_event_failure(self):
         service = prepared_service(self)
         owner = self.owner(service)
@@ -266,12 +289,16 @@ class QueueInterruptionIntegrationTests(C2Fixture):
         def submit(spec, execute, **callbacks): calls.update(callbacks); return "synthetic-task"
         owner = NS(controller=NS(interrupted_queue=service), queue_output=object(),
             queue_pending=["old-next"], queue_current=object(), queue_active=True,
-            _submit_background=submit, _append_info=Mock(), _release_download_lifecycle=Mock())
+            _submit_background=submit, _append_info=Mock(), _release_download_lifecycle=Mock(),
+            _record_task_elapsed=Mock(), _record_queue_elapsed=Mock())
+        run = owner.queue_current
         MainWindow._submit_interruption_stage(owner, "archive", Mock())
         calls["on_removed"](); calls["on_removed"]()
         self.assertEqual(owner.queue_pending, [])
         self.assertFalse(owner.queue_active)
         owner._release_download_lifecycle.assert_called_once()
+        owner._record_task_elapsed.assert_called_once_with(run, "中断待核对")
+        owner._record_queue_elapsed.assert_called_once_with("中断待核对")
 
     def test_restore_conflict_enters_existing_readonly_state(self):
         from douk_manager.startup import StartupState
@@ -300,7 +327,9 @@ class QueueInterruptionIntegrationTests(C2Fixture):
         owner.engine.stop_for_snapshot.assert_not_called()
 
 
-class ResumeExitCoordinatorTests(C2Fixture):
+class _QueueCoordinatorFixture(C2Fixture):
+    window_type = MainWindow
+
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
@@ -311,11 +340,11 @@ class ResumeExitCoordinatorTests(C2Fixture):
         AppConfig(
             engine_exe=str(paths.engine_exe), video_root=str(paths.video_root),
             index_root=str(paths.index_root), old_screenshot_dir=str(self.root / "old-screenshots"),
-            collector_token="SYNTHETIC_ONLY",
+            collector_port=0, collector_token="SYNTHETIC_ONLY",
         ).save(paths.config_file)
         with patch.dict(os.environ, {"DOUK_MANAGER_HOME": str(paths.root)}):
             state = WindowStateStore(QSettings(str(self.root / "window.ini"), QSettings.Format.IniFormat))
-            self.window = MainWindow(window_state_store=state)
+            self.window = self.window_type(window_state_store=state)
         self.addCleanup(self.dispose_window)
         self.window.poll_timer.stop()
         self.controller = self.window.controller
@@ -425,6 +454,149 @@ class ResumeExitCoordinatorTests(C2Fixture):
             self.controller.require_safe_write()
         self.window._run_post_actions_background.assert_not_called()
 
+
+class QueueInterruptionCloseoutTests(_QueueCoordinatorFixture):
+    window_type = ModernMainWindow
+
+    def setUp(self):
+        super().setUp()
+        self.window._modern_status_timer.stop()
+        self.window.modern_overview._timer.stop()
+        self.window.modern_overview._clock_timer.stop()
+
+    def begin_original_interruption(self):
+        self.activation.recover_locked(engine_safe=True)
+        self.service = self.controller.interrupted_queue = QueueInterruptionService(self.store, self.activation)
+        self.service.bind(self.snapshot.templates)
+        first, current, _ = self.snapshot.templates
+        self.service.context.completed.append(first.template_id)
+        document = current.configuration()
+        self.run.resume_run_id = self.run.resume_snapshot_id = None
+        self.run.planned_accounts = freeze_planned_accounts(document)
+        self.run.started_at = datetime.now()
+        self.service.bind_run(self.run, document, self.window._download_lifecycle_identity)
+        self.run.completion_marker.unlink()
+        self.process.returncode = None
+
+        native = self.root / "synthetic-native"
+        native.mkdir()
+        self.run.native_log_dir = native
+        (native / "download.log").write_text(
+            f"共有 {self.run.selected_accounts} 个账号的作品等待下载\n"
+            "开始处理第 1 个账号\n"
+            f"标识：{self.run.planned_accounts[0].mark}\n"
+            "筛选处理后作品数量: 1\n"
+            "下载视频作品 0 个\n跳过视频作品 1 个\n"
+            "下载图集作品 0 个\n跳过图集作品 0 个\n"
+            "下载实况作品 0 个\n跳过实况作品 0 个\n",
+            encoding="utf-8-sig",
+        )
+        self.engine.summarize_finished_run = Mock(wraps=type(self.engine).summarize_finished_run.__get__(self.engine))
+        self.engine._terminate_process_tree = Mock(side_effect=lambda *_args, **_kwargs: self.stop_process())
+
+        MainWindow._queue_monitor_refresh(self.window)
+        self.window.queue_save_interruption_button.click()
+        dialog = self.window._interruption_save_dialog
+        self.assertTrue(dialog.isVisible())
+        dialog.cancel_button.click()
+        self.assertTrue(dialog.save_requested)
+
+    def assert_interruption_elapsed_stopped(self, reason):
+        self.assertIsNone(self.window.queue_started_at)
+        self.assertIsNone(self.window.current_task_started_at)
+        labels = (self.window.queue_elapsed_label, self.window.task_elapsed_label)
+        elapsed = tuple(label.text() for label in labels)
+        for text in elapsed:
+            self.assertIn(reason, text)
+        self.window._update_elapsed_labels()
+        self.assertEqual(tuple(label.text() for label in labels), elapsed)
+
+    def test_original_interruption_rechecks_after_exit_and_previews_before_normal_close(self):
+        probe_entered, finish_probe = Event(), Event()
+
+        def probe():
+            self.probe_threads.append(get_ident())
+            if len(self.probe_threads) == 1:
+                probe_entered.set()
+                if not finish_probe.wait(5):
+                    raise RuntimeError("synthetic stop probe wait expired")
+                return ProcessProbe(ProcessProbeState.UNKNOWN, "synthetic first probe")
+            if len(self.probe_threads) == 2:
+                return ProcessProbe(ProcessProbeState.RUNNING, "synthetic child still exiting")
+            return ProcessProbe(ProcessProbeState.SAFE, "synthetic stop verified")
+
+        self.engine.probe_external_running = probe
+        self.addCleanup(finish_probe.set)
+        self.begin_original_interruption()
+        self.pump_until(probe_entered.is_set)
+        self.window._poll_processes()
+        self.pump_until(lambda: self.service.deferred is not None)
+        self.assertFalse(self.service.archive_started)
+        finish_probe.set()
+        self.pump_until(lambda: not self.window.coordinator.has_active_tasks())
+
+        snapshot = self.service.saved
+        evidence = self.store.read_final_evidence(snapshot.snapshot_id)
+        self.assertEqual(evidence["position"]["last_confirmed_a_number"], 1)
+        self.assertEqual(evidence["position"]["completed_template_ids"], [snapshot.templates[0].template_id])
+        self.assertEqual(evidence["position"]["current_template_id"], snapshot.templates[1].template_id)
+        self.assertEqual(evidence["facts"], [{"task_index": 1, "a_number": 1, "status": "all_skipped"}])
+        self.assert_interruption_elapsed_stopped("已中断")
+        self.engine._terminate_process_tree.assert_called_once()
+        self.engine.summarize_finished_run.assert_called_once()
+        self.assertEqual(len(self.probe_threads), 3)
+
+        self.window.queue_resume_saved_button.click()
+        dialog = self.window._interruption_resume_dialog
+        self.pump_until(lambda: dialog.snapshots.count() == 2)
+        item = next(dialog.snapshots.item(row) for row in range(dialog.snapshots.count())
+                    if dialog.snapshots.item(row).data(Qt.ItemDataRole.UserRole) == snapshot.snapshot_id)
+        dialog.snapshots.setCurrentItem(item)
+        self.pump_until(lambda: dialog._view is not None)
+        self.assertEqual(dialog._view.plan.position.last_confirmed_a_number, 1)
+        self.assertIn("A1", dialog.position.text())
+        self.assertIn(snapshot.templates[2].template_id, [item.template_id for item in dialog._view.plan.templates])
+        dialog.reject()
+        self.assert_finished_and_close()
+
+    def test_original_interruption_with_unknown_stop_preserves_snapshot_and_write_gate(self):
+        self.probe_state = ProcessProbeState.UNKNOWN
+        self.begin_original_interruption()
+        self.pump_until(lambda: not self.window.coordinator.has_active_tasks())
+        self.window._poll_processes()
+        self.pump_until(lambda: not self.window.coordinator.has_active_tasks())
+        snapshot = self.service.saved
+        self.assertIsNotNone(self.store.load_snapshot(snapshot.snapshot_id))
+        with self.assertRaises(ValueError):
+            self.store.read_final_evidence(snapshot.snapshot_id)
+        self.assertEqual(self.service.phase, "REVIEW_REQUIRED")
+        self.assertTrue(self.controller._download_lifecycle_active)
+        self.assertTrue(self.run.review_control.is_file())
+        self.assert_interruption_elapsed_stopped("中断待核对")
+        self.assertFalse(MainWindow._resume_ui_state(self.window)[0])
+        with self.assertRaises(ControllerError):
+            self.controller.require_safe_write()
+        self.assertEqual(self.active.read_bytes(), self.before)
+        self.assertEqual({p: p.read_bytes() for p in self.protected}, self.protected)
+        self.engine._terminate_process_tree.assert_called_once()
+        self.assertEqual(len(self.probe_threads), 4)
+
+    def test_original_interruption_archives_without_inventing_account_on_summary_failure(self):
+        self.begin_original_interruption()
+        self.engine.summarize_finished_run.side_effect = OSError("synthetic summary failure")
+        self.pump_until(lambda: not self.window.coordinator.has_active_tasks())
+        self.window._poll_processes()
+        self.pump_until(lambda: not self.window.coordinator.has_active_tasks())
+        snapshot = self.service.saved
+        evidence = self.store.read_final_evidence(snapshot.snapshot_id)
+        self.assertIsNone(evidence["position"]["last_confirmed_a_number"])
+        self.assertIn("FINAL_LOG_UNRELIABLE", evidence["gaps"])
+        self.assertEqual(evidence["facts"], [])
+        self.assert_interruption_elapsed_stopped("已中断")
+        self.assert_finished_and_close()
+
+
+class ResumeExitCoordinatorTests(_QueueCoordinatorFixture):
     def test_cancel_when_process_exits_during_confirmation_keeps_gui_responsive_in_lock_wait(self):
         self.process.returncode = None
         self.window._confirm_cancel_all_downloads.side_effect = lambda: bool(self.stop_process())

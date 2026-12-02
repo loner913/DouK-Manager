@@ -474,10 +474,29 @@ class EngineService:
         )
         return self.current
 
+    def _snapshot_stop_probe(self, run: EngineRun) -> ProcessProbe:
+        if self.current is not run or run.mode != ENGINE_MODE_BATCH:
+            return ProcessProbe(ProcessProbeState.UNKNOWN, "snapshot run is not owned")
+        if run.running:
+            return ProcessProbe(ProcessProbeState.RUNNING, "download wrapper is still running")
+        probe = self.probe_external_running()
+        if self.current is not run:
+            return ProcessProbe(ProcessProbeState.UNKNOWN, "snapshot run ownership changed during probe")
+        return probe
+
     def snapshot_run_stopped(self, run: EngineRun) -> bool:
-        """Fail closed: neither a wrapper exit nor an unknown probe is proof."""
-        return (self.current is run and run.mode == ENGINE_MODE_BATCH and not run.running
-                and self.probe_external_running().state is ProcessProbeState.SAFE)
+        """A wrapper exit alone does not prove that the engine stopped."""
+        return self._snapshot_stop_probe(run).state is ProcessProbeState.SAFE
+
+    def confirm_snapshot_stop(self, run: EngineRun) -> ProcessProbe:
+        """Recheck an exited wrapper in the archive worker without stopping it again."""
+        probe = self._snapshot_stop_probe(run)
+        for delay in (0.15, 0.5):
+            if probe.state is ProcessProbeState.SAFE or self.current is not run or run.running:
+                break
+            time.sleep(delay)
+            probe = self._snapshot_stop_probe(run)
+        return probe
 
     def stop_for_snapshot(self, run: EngineRun, *, timeout: float = 15.0) -> bool:
         if self.current is not run or run.mode != ENGINE_MODE_BATCH:

@@ -243,7 +243,13 @@ class QueueInterruptionService:
         if self.context is None or self.context.run is not run or not self.blocking:
             return None
         self.deferred = (run, assessment)
-        return "archive" if self.stopped and self.phase == "WAIT_EXIT" else "defer"
+        if self.stopped and self.phase == "WAIT_EXIT":
+            return "archive"
+        if self.phase == "REVIEW_REQUIRED" and self.saved is not None and not run.running:
+            # The first check may have raced with child-process exit. The archive
+            # worker still has to prove the stop before writing final evidence.
+            return "archive"
+        return "defer"
 
     def take_deferred(self):
         value, self.deferred = self.deferred, None
