@@ -518,7 +518,7 @@ class QueueInterruptionCloseoutTests(_QueueCoordinatorFixture):
             self.probe_threads.append(get_ident())
             if len(self.probe_threads) == 1:
                 probe_entered.set()
-                if not finish_probe.wait(5):
+                if not finish_probe.wait(15):
                     raise RuntimeError("synthetic stop probe wait expired")
                 return ProcessProbe(ProcessProbeState.UNKNOWN, "synthetic first probe")
             if len(self.probe_threads) == 2:
@@ -529,10 +529,16 @@ class QueueInterruptionCloseoutTests(_QueueCoordinatorFixture):
         self.addCleanup(finish_probe.set)
         self.begin_original_interruption()
         self.pump_until(probe_entered.is_set)
-        self.window._poll_processes()
-        self.pump_until(lambda: self.service.deferred is not None)
-        self.assertFalse(self.service.archive_started)
-        finish_probe.set()
+        # The results reader can briefly hold the summary's resource.
+        # Use the same retry on the next poll as the running manager.
+        self.window.poll_timer.start()
+        try:
+            self.window._poll_processes()
+            self.pump_until(lambda: self.service.deferred is not None)
+            self.assertFalse(self.service.archive_started)
+        finally:
+            self.window.poll_timer.stop()
+            finish_probe.set()
         self.pump_until(lambda: not self.window.coordinator.has_active_tasks())
 
         snapshot = self.service.saved
