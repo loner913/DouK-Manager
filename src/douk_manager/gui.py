@@ -5070,7 +5070,8 @@ class MainWindow(QMainWindow):
             return
         identity = str(getattr(self, "_download_lifecycle_identity", ""))
         if state.lifecycle != identity or getattr(self, "_queue_monitor_finished_reason", ""):
-            config = self.controller.config
+            effective_config = getattr(self.controller, "download_post_config", None)
+            config = effective_config() if effective_config is not None else self.controller.config
             state.configure(config.screenshot_post_mode, config.index_post_mode, config.cleanup_after_index)
             state.start(identity)
             self._queue_monitor_total = len(getattr(self, "queue_pending", ())) + 1

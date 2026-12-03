@@ -1076,6 +1076,15 @@ class ResumeLocalEditingTests(C2Fixture):
             self.assertIn("不预判", self.dialog.date_help_text.text())
             self.assertIn("账号数不是预计作品数", self.dialog.date_help_text.text())
 
+    def test_range_identifies_the_original_templates_from_the_selected_snapshot(self):
+        expected = {template.template_id: template.name for template in self.snapshot.templates}
+        table = self.dialog.range_table
+        self.assertGreater(table.topLevelItemCount(), 1)
+        for index in range(table.topLevelItemCount()):
+            row = table.topLevelItem(index)
+            self.assertIn(expected[row.data(0, Qt.ItemDataRole.UserRole)], row.text(0))
+            self.assertEqual(row.toolTip(0), row.text(0))
+
     def test_range_click_and_keyboard_do_not_select_or_request(self):
         from PySide6.QtCore import QPoint
         from PySide6.QtTest import QTest

@@ -66,7 +66,9 @@ class QueueInterruptionIntegrationTests(C2Fixture):
         controller = object.__new__(ManagerController)
         controller.interrupted_queue = service
         controller.paths = NS(lock_file=self.root / "settings.lock")
-        controller.engine = NS(snapshot_run_stopped=Mock(return_value=stopped), external_running=Mock(return_value=False))
+        probe = ProcessProbe(ProcessProbeState.SAFE if stopped else ProcessProbeState.UNKNOWN, "synthetic")
+        controller.engine = NS(confirm_snapshot_stop=Mock(return_value=probe))
+        controller.logger = Mock()
         controller.startup_state = StartupState.READY
         controller._download_lifecycle_active = True
 
@@ -307,7 +309,8 @@ class QueueInterruptionIntegrationTests(C2Fixture):
         owner = object.__new__(ManagerController)
         owner.interrupted_queue = QueueInterruptionService(self.store, self.activation)
         owner.paths = NS(lock_file=self.root / "settings.lock")
-        owner.engine = NS(snapshot_run_stopped=Mock(return_value=True), external_running=Mock(return_value=False))
+        owner.engine = NS(confirm_snapshot_stop=Mock(return_value=ProcessProbe(ProcessProbeState.SAFE, "synthetic")))
+        owner.logger = Mock()
         owner.startup_state = StartupState.READY
         with self.assertRaisesRegex(ControllerError, "REQUIRES_REVIEW"):
             owner.restore_resume_settings(NS(resume_run_id=uid(800)))
@@ -329,6 +332,7 @@ class QueueInterruptionIntegrationTests(C2Fixture):
 
 class _QueueCoordinatorFixture(C2Fixture):
     window_type = MainWindow
+    post_config = {}
 
     @classmethod
     def setUpClass(cls):
@@ -341,6 +345,7 @@ class _QueueCoordinatorFixture(C2Fixture):
             engine_exe=str(paths.engine_exe), video_root=str(paths.video_root),
             index_root=str(paths.index_root), old_screenshot_dir=str(self.root / "old-screenshots"),
             collector_port=0, collector_token="SYNTHETIC_ONLY",
+            **self.post_config,
         ).save(paths.config_file)
         with patch.dict(os.environ, {"DOUK_MANAGER_HOME": str(paths.root)}):
             state = WindowStateStore(QSettings(str(self.root / "window.ini"), QSettings.Format.IniFormat))
@@ -603,6 +608,10 @@ class QueueInterruptionCloseoutTests(_QueueCoordinatorFixture):
 
 
 class ResumeExitCoordinatorTests(_QueueCoordinatorFixture):
+    def setUp(self):
+        super().setUp()
+        self.engine._terminate_process_tree = Mock(side_effect=lambda *_args, **_kwargs: self.stop_process())
+
     def test_cancel_when_process_exits_during_confirmation_keeps_gui_responsive_in_lock_wait(self):
         self.process.returncode = None
         self.window._confirm_cancel_all_downloads.side_effect = lambda: bool(self.stop_process())
@@ -656,7 +665,27 @@ class ResumeExitCoordinatorTests(_QueueCoordinatorFixture):
             self.window._poll_processes()
             self.assert_finished_and_close()
             restore.assert_called_once_with(self.run)
-        self.process.send_signal.assert_called_once()
+        self.engine._terminate_process_tree.assert_called_once_with(self.process, timeout=15.0, force=True)
+        self.process.send_signal.assert_not_called()
+
+    def test_running_cancel_retries_stop_probe_before_restoring_and_closing(self):
+        self.process.returncode = None
+        observations = []
+
+        def probe():
+            self.probe_threads.append(get_ident())
+            snapshot = self.active.read_bytes()
+            observations.append(snapshot)
+            state = ProcessProbeState.RUNNING if len(observations) == 1 else ProcessProbeState.SAFE
+            return ProcessProbe(state, "synthetic child shutdown")
+
+        self.engine.probe_external_running = probe
+        self.window._cancel_all_downloads()
+        self.pump_until(lambda: not self.run._resume_exit_restore.pending)
+        self.window._poll_processes()
+        self.assert_finished_and_close()
+        self.assertEqual(observations, [self.temporary, self.temporary])
+        self.assertIn("User cancelled the current batch", self.run.task_log.read_text(encoding="utf-8"))
 
     def test_summary_removal_during_running_cancel_waits_for_recovery(self):
         self.process.returncode = None
@@ -694,6 +723,8 @@ class ResumeExitCoordinatorTests(_QueueCoordinatorFixture):
         with patch.object(self.activation, "_atomic", side_effect=OSError("synthetic restore failure")):
             self.window._poll_processes()
             self.assert_waiting_for_review(stopped=True)
+        self.assertTrue(self.window.close())
+        self.assert_files(restored=False)
 
     def test_rejected_recovery_enters_review_without_writes(self):
         with patch.object(self.window.coordinator, "start", side_effect=TaskRejectedError("synthetic admission denial")):
@@ -705,6 +736,29 @@ class ResumeExitCoordinatorTests(_QueueCoordinatorFixture):
         self.run.interrupted_template_id = self.snapshot.templates[-1].template_id
         self.window._cancel_all_downloads()
         self.assert_waiting_for_review(stopped=True)
+
+
+class ResumePostMonitorTests(_QueueCoordinatorFixture):
+    window_type = ModernMainWindow
+    post_config = {"screenshot_post_mode": "none", "index_post_mode": "none", "cleanup_after_index": False}
+
+    def test_monitor_and_session_follow_the_saved_post_options(self):
+        state = self.window._queue_monitor_state
+        expected = {"screenshots": "queue", "index": "batch", "cleanup": "batch"}
+        self.assertEqual(self.controller.config.screenshot_post_mode, "none")
+        self.assertEqual(self.controller.config.index_post_mode, "none")
+        self.assertEqual(state.modes, expected)
+        with patch.object(self.window, "_append_info") as log:
+            for timing in ("batch", "queue"):
+                binding = NS(timing=timing, task_id=timing, generation=1, deduplicate_key=timing)
+                MainWindow._queue_post_begin(self.window, binding)
+                MainWindow._queue_post_settled(self.window, binding, NS(name="SUCCEEDED"))
+            MainWindow._queue_monitor_finished(self.window, "已完成")
+        self.assertEqual(state.states, dict.fromkeys(expected, "completed"))
+        view = self.window.queue_monitor_widget
+        self.assertEqual(view.description.text(), "各步骤结果见下方。")
+        self.assertTrue(all(label.text() == "已完成" for _, label in view.stage_labels.values()))
+        log.assert_not_called()
 
 
 class C3SavedQueueFacadeTests(C2Fixture):

@@ -660,8 +660,14 @@ class EngineService:
         target = run or self.current
         if target is None or target.mode != ENGINE_MODE_BATCH:
             raise EngineError("当前没有可取消的账号批量下载任务。")
+        resuming = isinstance(getattr(target, "resume_run_id", None), str) and bool(target.resume_run_id)
         if target.running:
-            if _is_windows():
+            if resuming:
+                if self.current is not target:
+                    raise EngineError("SNAPSHOT_RUN_NOT_OWNED")
+                # Stop the tree while the wrapper PID still identifies its children.
+                self._terminate_process_tree(target.process, timeout=timeout, force=True)
+            elif _is_windows():
                 try:
                     target.process.send_signal(signal.CTRL_BREAK_EVENT)
                     target.process.wait(timeout=min(2.0, timeout))
@@ -683,8 +689,7 @@ class EngineService:
                     + "\n"
                 )
         finally:
-            if self.current is target and not (isinstance(getattr(target, "resume_run_id", None), str)
-                                               and target.resume_run_id):
+            if self.current is target and not resuming:
                 self.current = None
         return target.task_log
 
