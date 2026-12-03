@@ -1200,12 +1200,16 @@ QDialog#interruptedQueueResume QLineEdit[dateChanged="true"]:focus,QDialog#inter
             for control in self.range_table.findChildren(QLineEdit): control.blockSignals(True)
             self.range_table.clear()
         self._draft = {}
-        original_options = {template.template_id: template.run_options() for template in view.snapshot.templates}
+        originals = {template.template_id: template for template in view.snapshot.templates}
         for index, template in enumerate(view.plan.templates):
             options = template.run_options()
+            original_template = originals[template.template_id]
+            original_options = original_template.run_options()
             first, last = template.numbers[0], template.numbers[-1]
             row = self.range_table.topLevelItem(index) if retain_parameters else QTreeWidgetItem()
-            row.setText(0, f"模板{template.ordinal} · A{first}…A{last}（{len(template.numbers)}项）")
+            label = f"模板{template.ordinal} · {original_template.name} · A{first}…A{last}（{len(template.numbers)}项）"
+            row.setText(0, label)
+            row.setToolTip(0, label)
             row.setData(0, Qt.ItemDataRole.UserRole, template.template_id)
             if not retain_parameters: self.range_table.addTopLevelItem(row)
             draft = self._draft[template.template_id] = {"batch_accounts": options["batch_accounts"], "rest_seconds": options["rest_seconds"]}
@@ -1217,7 +1221,7 @@ QDialog#interruptedQueueResume QLineEdit[dateChanged="true"]:focus,QDialog#inter
                 field.setReadOnly(self.mode.currentData() != "custom")
                 field.blockSignals(False)
                 self._parameter_text[template.template_id, key] = field.text()
-                original = original_options.get(template.template_id, {}).get(key)
+                original = original_options.get(key)
                 minimum = 1 if key == "batch_accounts" else 0
                 if not retain_parameters:
                     field.textEdited.connect(lambda _text, tid=template.template_id, name=key, control=field:

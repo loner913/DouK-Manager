@@ -24,6 +24,7 @@ from douk_manager.core.engine import (
     MONITOR_RUN_COMMAND,
     EngineRun,
     EngineService,
+    ProcessProbeState,
 )
 from douk_manager.core.engine_update import (
     EnginePackagePreview,
@@ -1230,16 +1231,21 @@ class ManagerController:
         service = self.interrupted_queue
         stopped = False
         try:
-            if not self.engine.snapshot_run_stopped(run):
-                raise ControllerError("RESUME_STOP_NOT_CONFIRMED")
             with critical_section(self.paths.lock_file):
-                stopped = not self.engine.external_running()
+                probe = self.engine.confirm_snapshot_stop(run)
+                stopped = probe.state is ProcessProbeState.SAFE
+                if not stopped:
+                    self.logger.warning("续跑恢复前未确认下载进程已停止（%s）：%s",
+                                        probe.state.value, probe.details)
+                    raise ControllerError("RESUME_STOP_NOT_CONFIRMED")
                 service.activation.recover_locked(
                     engine_safe=stopped,
                     expected_owner=(run.resume_run_id, getattr(run, "resume_snapshot_id", None),
                                     getattr(run, "interrupted_template_id", None)),
                 )
-        except Exception:
+        except Exception as exc:
+            detail = str(exc) if isinstance(exc, InterruptedQueueError) else type(exc).__name__
+            self.logger.warning("续跑配置恢复失败（停止已确认=%s）：%s", stopped, detail)
             self.mark_resume_settings_for_review(run, stopped=stopped)
             raise ControllerError("RESUME_ACTIVATION_REQUIRES_REVIEW") from None
 
@@ -1254,10 +1260,16 @@ class ManagerController:
     def finalize_queue_interruption(self, operation_id, normally_finished=False):
         service = self.interrupted_queue
         run = service.context.run
-        stopped = run is None or self.engine.snapshot_run_stopped(run)
+        stopped = run is None
         try:
             if run is not None:
-                self.restore_resume_settings(run)
+                probe = self.engine.confirm_snapshot_stop(run)
+                stopped = probe.state is ProcessProbeState.SAFE
+                if stopped:
+                    self.restore_resume_settings(run)
+                else:
+                    self.logger.warning("中断后未确认下载进程已停止（%s）：%s",
+                                        probe.state.value, probe.details)
             result = service.finalize(operation_id, stopped=stopped, normally_finished=normally_finished)
             if run is not None and self.engine.current is run:
                 self.engine.current = None
