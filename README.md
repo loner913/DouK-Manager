@@ -39,7 +39,7 @@
 
 应用内 ZIP 更新与程序回退支持同布局操作。旧布局更新时保留原有数据目录，5.8 的同级 `Volume` 原地保留。回退前备份完整 `Volume`，回退时恢复程序文件并继续使用当前数据目录。5.8 更新时，无法核验归属的同名文件或目录会阻止替换。跨布局切换需要单独准备对应引擎目录和数据。
 
-隔离实机已验证定制 5.8 的首次登记、下载与账号汇总、同包更新、程序回退和回退后复跑。当前适配使用 Manager 源码候选联调，便携 EXE 构建和成品验收待进行。[开发说明与联调记录](docs/designs/v0.1.7/2026-12-07-cxfreeze-layout-decision.md)
+隔离实机已验证定制 5.8 的首次登记、下载与账号汇总、同包更新、程序回退和回退后复跑。随后用 Manager 便携版 #128 复跑 A3，完成启动检查、进度显示、去重、原生日志读取和账号汇总，引擎正常退出。[开发说明与联调记录](docs/designs/v0.1.7/2026-12-07-cxfreeze-layout-decision.md)
 
 ## 版本历史
 
@@ -259,7 +259,9 @@ python -B -X utf8 tests/run_suite.py
 3. 打包生成 ZIP 和 SHA-256 校验文件。核验 ZIP 后解压到隔离目录，再运行 `DouKManager.exe`。
 
 Artifact 名称格式为 `DouK-Manager_Windows_X64-v0.1.7-<ref>-run-<run>-<sha>`。
-本轮适配的程序包构建和成品验收仍待进行。
+本轮已实测的 Windows X64 便携包为构建 #128，构建提交为 `15a33462d95ddcf019cc88188254130d716813ce`。从 GitHub Artifacts 下载的外层 ZIP 的 SHA-256 为 `9e0830588a9f76c4da493e4718fa0f7ee923d7c7f432f18ac6087437716ad8c8`。[构建 #128](https://github.com/loner913/DouK-Manager/actions/runs/48807386318)
+PR #14 以 `develop` 为目标。合并后工作流会重新自检并打包，用该次构建记录核对新 ZIP 的 SHA-256，用包内 `BUILD-INFO.txt` 核对源码提交。[PR #14](https://github.com/loner913/DouK-Manager/pull/14)
+
 编译产物、运行数据和正式账号资料都不会写入源码仓库。
 
 ## v0.1.0 稳定版
