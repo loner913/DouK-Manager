@@ -281,6 +281,9 @@ class ResultDashboardGuiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             window, home_patch = self._window(Path(directory))
             try:
+                # Entering the page refreshes the dashboard model asynchronously.
+                window.tabs.setCurrentIndex(window.dashboard_tab_index)
+                self._run_until(lambda: not window.coordinator.has_active_tasks())
                 rows = [
                     DashboardAccountRow(number, AccountStatus.DOWNLOADED, False)
                     for number in range(1, 1501)
@@ -319,7 +322,6 @@ class ResultDashboardGuiTests(unittest.TestCase):
                     "未开始",
                 )
 
-                window.tabs.setCurrentIndex(window.dashboard_tab_index)
                 window.dashboard_account_scope.setCurrentIndex(
                     window.dashboard_account_scope.findData("all")
                 )

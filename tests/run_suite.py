@@ -1,5 +1,6 @@
 """Run unittest with an isolated manager home and temporary directory."""
 
+import faulthandler
 import os
 from pathlib import Path
 import sys
@@ -7,14 +8,36 @@ import tempfile
 import unittest
 
 
-class HeadlessTestResult(unittest.TextTestResult):
-    def stopTest(self, test):
-        from PySide6.QtCore import QCoreApplication, QEvent
+_GITHUB_ACTIONS = os.environ.get("GITHUB_ACTIONS") == "true"
 
-        if QCoreApplication.instance() is not None:
-            # A headless unittest run does not enter Qt's main event loop.
-            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-        super().stopTest(test)
+
+class HeadlessTestResult(unittest.TextTestResult):
+    def startTest(self, test):
+        if _GITHUB_ACTIONS:
+            faulthandler.dump_traceback_later(90, repeat=True)
+        super().startTest(test)
+
+    def addError(self, test, err):
+        super().addError(test, err)
+        if _GITHUB_ACTIONS:
+            self.stream.writeln(self.errors[-1][1])
+
+    def addFailure(self, test, err):
+        super().addFailure(test, err)
+        if _GITHUB_ACTIONS:
+            self.stream.writeln(self.failures[-1][1])
+
+    def stopTest(self, test):
+        try:
+            from PySide6.QtCore import QCoreApplication, QEvent
+
+            if QCoreApplication.instance() is not None:
+                # A headless unittest run does not enter Qt's main event loop.
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            super().stopTest(test)
+        finally:
+            if _GITHUB_ACTIONS:
+                faulthandler.cancel_dump_traceback_later()
 
 
 def initialize_windows_qt(font_directory: Path):

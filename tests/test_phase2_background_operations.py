@@ -2412,10 +2412,15 @@ class EngineUpdateCoordinatorCorrectionTests(unittest.TestCase):
         archive: Path,
         state: StartupState = StartupState.READY,
     ) -> SimpleNamespace:
+        engine_root = Path("synthetic-engine")
         controller = SimpleNamespace(
             startup_state=state,
             logger=Mock(),
             config=SimpleNamespace(collector_port=18765),
+            paths=SimpleNamespace(
+                engine_exe=engine_root / "main.exe",
+                volume=engine_root / "_internal" / "Volume",
+            ),
             preview_engine_update=Mock(return_value=cls._preview_payload(archive)),
             apply_engine_update=Mock(return_value=cls._apply_payload(archive)),
             start_collector=Mock(return_value=Path("synthetic-collector.log")),
