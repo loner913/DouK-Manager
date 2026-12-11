@@ -9,33 +9,42 @@
 - DouK-Downloader 下载引擎调用；
 - 账号截图安全归档；
 - 视频账号文件夹快捷方式索引；刷新和独立清理都会按类别显示发现、计划、删除、失败与剩余数量；
-- 启动前、修改前和下载前只备份 3 个关键文件并自动限制保留数量；下载引擎更新前完整备份 Volume；
+- 启动、修改和下载流程备份关键数据，下载引擎更新和回退前完整备份 Volume。
 - 管理器日志和下载任务日志。
-- 下载引擎 ZIP 只读预检、安全更新和旧引擎程序永久留存；更新时移动保留唯一正式 Volume。
+- 支持下载引擎 ZIP 只读预检、安全更新和程序回退，数据目录由所选引擎 EXE 确定。
 - 独立结果看板、后台任务生命周期协调，以及可恢复且屏幕安全的主窗口布局。
 
 ## V0.1.7 UI 改造交付说明
 
-本分支 `feature/ui-redesign-v0.1.7-followup` 在 V0.1.7 的基础上更新管理界面与下载队列，适用于 Windows X64。版本标识继续使用 `0.1.7`。
+本分支 `manager-v0.1.7-new-ui-cxfreeze-engine` 延续 V0.1.7 新 UI 与下载队列，并适配用 cx_Freeze 打包的 5.8 下载引擎。Manager 的版本标识为 `0.1.7`，Windows X64 便携包使用 PyInstaller 构建。
 
 - 统一**页面导航、活动中心与主题**，改善窄窗口侧栏和深色活动徽标。搜索支持定位页面、按钮、账号和任务。
 - **下载队列**增加账号级进展与结果汇总，并完善运行控制和后处理状态。
 - **保存并中断**可保留待续跑的队列。确认续跑前可核对账号范围、日期和下载参数，异常退出后由后台恢复活动配置。
 - 新版**管理器图标**已接入，Windows 上的实际显示随便携包验收。
 
-Windows 便携包已分阶段完成独立环境验收，覆盖真实下载、账号级进度、中断续跑、配置恢复和后处理。最终受测候选为 `651333d`。正式数据验收及原版中断时的跨账号时序保留为延期项。
+此前的新 UI 便携包验收覆盖真实下载、账号级进度、中断续跑、配置恢复和后处理，记录对应候选 `651333d`。该次验收的正式数据与原版中断跨账号时序保留为延期项。
 [UI 改造补充说明](docs/designs/v0.1.7/UI-REDESIGN-FOLLOWUP.md) 记录完整交付范围、验收结果与构建方式。
 
 下文的旧版本说明及 722 项回归属于此前的 V0.1.7 候选。构建历史见 [2026-09-16 交付附录](docs/designs/v0.1.7/RELEASE-CLOSURE-ADDENDUM-2026-09-16.md)。
 
+## 下载引擎接入与维护
+
+| 下载引擎布局 | 在设置中选择的 EXE | 正式数据目录 |
+| --- | --- | --- |
+| 旧版 PyInstaller | `main.exe` | EXE 所在目录下的 `_internal/Volume` |
+| 5.8 cx_Freeze | `DouK-Downloader.exe` | EXE 同级的 `Volume` |
+
+首次接入 5.8 时，在独立引擎目录解压可信的原始 Windows X64 ZIP。在 Manager 的「设置」中选择 `DouK-Downloader.exe`，点「仅保存正式路径并重新检查」，再点「首次登记 5.8 引擎」。选择刚才用于解压的 ZIP，输入从可信发布或构建记录取得的 SHA-256。登记会核对安装目录中的程序文件并保存归属清单。引擎初始化数据并通过启动检查后，可以在 Manager 的下载队列中运行任务。
+
+应用内 ZIP 更新与程序回退支持同布局操作。旧布局更新时保留原有数据目录，5.8 的同级 `Volume` 原地保留。回退前备份完整 `Volume`，回退时恢复程序文件并继续使用当前数据目录。5.8 更新时，无法核验归属的同名文件或目录会阻止替换。跨布局切换需要单独准备对应引擎目录和数据。
+
+隔离实机已验证定制 5.8 的首次登记、下载与账号汇总、同包更新、程序回退和回退后复跑。随后用 Manager 便携版 #128 复跑 A3，完成启动检查、进度显示、去重、原生日志读取和账号汇总，引擎正常退出。[开发说明与联调记录](docs/designs/v0.1.7/2026-12-07-cxfreeze-layout-decision.md)
+
 ## 版本历史
 
 仓库使用 `v0.1.0` 表示首个正式稳定版；后续版本在 `develop` 上持续验收。
-当前 `v0.1.7` 本地候选已完成各功能项 C/D、固定部署环境的全程序 UI 排查和问题修复，
-现已统一源码、运行时与 Windows 构建身份，本轮完整隔离回归和源码候选前台版本确认通过。版本级 E 尚未完成；
-没有 push、PR、正式构建、Tag 或 GitHub Release。当前本地分支已按最终命名规则收口为
-`feature/v0.1.7-final`，由已验收候选原地重命名，没有重新合并旧功能分支。既有 V0.1.6 集成历史、`v0.1.0`
-Tag/Release 和 `main` 均保持不变。
+V0.1.7 初版候选及其验收边界见 [交付附录](docs/designs/v0.1.7/RELEASE-CLOSURE-ADDENDUM-2026-09-16.md)。
 
 | 版本 | 定位 | 主要新增与修复 |
 | --- | --- | --- |
@@ -62,30 +71,23 @@ v0.1.7 在 v0.1.6 基础上完成日常操作效率、候选账号管理、启�
 - 完成固定 27 英寸、2560×1440、Windows 100% 环境的全程序 UI/功能排查和首轮修复；
 - 提供与当前界面、数据影响和恢复边界对应的 V0.1.7 完整使用手册。
 
-当前仅为本地候选：既有功能项的隔离自动验证和前台验收已完成；版本身份已统一为 `0.1.7`，
-本轮完整隔离回归为 722 项、720 项通过、2 项条件跳过、0 失败；源码候选前台显示 V0.1.7、到达 READY 并正常退出。
-正式包尚未构建，版本级 E 尚未执行。
-顶部搜索目前只支持页面/功能导航，
-账号与任务搜索或占位文案收窄已登记为后续版本优化 `V017-OPT-SEARCH-001`，不属于本次发布阻塞项。
+V0.1.7 初版候选的隔离回归为 722 项，720 项通过，2 项条件跳过，0 失败。该次源码候选的前台检查确认版本显示为 V0.1.7，到达 READY 并正常退出。后续 UI 改造的验收范围见上方交付说明。
 
 详细发布说明见 [RELEASE-NOTES-v0.1.7.md](RELEASE-NOTES-v0.1.7.md)，问题状态见
 [V0.1.7 UI 与功能问题清单](docs/designs/v0.1.7/UI-ISSUES.md)。
 
 ## 下载引擎提速阶段状态
 
-DouK-Manager 当前只配套下载引擎已经验收并冻结的两个定制提速阶段：
+定制下载引擎沿用了此前已验收的两项提速改动。
 
 - 第一阶段：标准账号长链接优先本地正则解析；未命中、不确定、异常或短链接回退原 GET。
   [固定分支](https://github.com/loner913/TikTokDownloader/tree/perf/stage-01-user-link-shortcut)
   · [固定提交](https://github.com/loner913/TikTokDownloader/commit/0b88ed875558064be026952fb98cd2b3174a4047)
-- 第二阶段：固定每批 20 个账号的 Info 批量预取，异常时回退原单账号 Info，并保持原有
-  `50/30` 暂停机制。
+- 第二阶段：每批最多 20 个账号的 Info 批量预取，异常时回退单账号 Info。批量预取遵守当前队列的暂停边界。
   [固定分支](https://github.com/loner913/TikTokDownloader/tree/perf/stage-02-info-batch)
   · [固定提交](https://github.com/loner913/TikTokDownloader/commit/34ae30fb6c4c2f6468ee777e649e3d20277280a8)
 
-下载引擎提速研发在第二阶段批量 Info 完成后正式结束。第三、第四阶段及随机等待均值配置
-不属于当前产品或候选包；阶段细节和验收边界见
-[引擎提速阶段收尾记录](https://github.com/loner913/TikTokDownloader/blob/docs/performance-stage-closeout/docs/performance-stages.md)。
+定制 5.8 同时继承账号批次和暂停设置。在兼容引擎中，Manager 默认每批 50 个账号，暂停 150 秒，可以在设置页调整。[引擎提速阶段收尾记录](https://github.com/loner913/TikTokDownloader/blob/docs/performance-stage-closeout/docs/performance-stages.md) [定制 5.8 引擎分支](https://github.com/loner913/TikTokDownloader/tree/engine-5.8-stable-cxfreeze)
 
 ## v0.1.6 账号、日志与引擎安全
 
@@ -188,9 +190,8 @@ Windows 正常关机倒计时。
 
 ## 任务模板怎样复用
 
-- `F:\DouK-Manager\Data\Tasks\*.json` 是永久保留、可反复使用的完整任务模板；
-- 下载器不会直接读取 `Data\Tasks`，它始终只读取唯一正式
-  `_internal\Volume\settings.json`；
+- 管理器数据目录中 `Data/Tasks/` 下的文件是可以反复使用的完整任务模板。
+- 管理器将选中的模板写入当前引擎数据目录中的 `Volume/settings.json`，再启动引擎。
 - “将勾选任务设为正式 settings.json”会先备份 3 个关键文件，再把一个模板复制为正式文件；
 - “按顺序运行勾选任务”会逐个执行“备份 → 激活为正式 settings.json → 启动下载”；
 - 队列列表完全关闭拖放；高亮任务后可移到最前、上移、下移、最后或指定第 N 位；
@@ -205,28 +206,21 @@ Windows 正常关机倒计时。
 
 ## 重要安全原则
 
-1. 唯一正式数据始终位于下载引擎的 `_internal\Volume`。
+1. 正式 `Volume` 由所选下载引擎 EXE 的布局确定。
 2. `settings_master.json` 的 `enable` 不会因任务选择而改变。
 3. 任务选择只在任务版 `settings.json` 中设置 `enable`。
 4. 只有用户明确勾选时，才会把所选账号的 `earliest` 写回主档。
 5. 所有正式 JSON 使用“临时文件 + 校验 + 原子替换”。
-6. 修改正式数据或启动批量下载前必须先完成关键文件备份；后台监听沿用管理器启动时的关键快照，不重复备份；完整 Volume 备份只在手动确认或更新引擎前执行。
-7. 更新下载引擎时禁止覆盖 `_internal\Volume`。
+6. 修改正式数据或启动批量下载前必须先完成关键文件备份。后台监听沿用启动时的关键快照。手动完整备份、引擎更新和程序回退会备份整个 `Volume`。
+7. 更新引擎和程序回退保留当前正式 `Volume`。
 8. 本仓库禁止提交数据库、主档、任务配置、Cookie、截图、日志和备份。
 9. 旧采集器 Excel 只补齐尾部缺失账号；既有行即使链接写法不同也原样保留。
 10. 同名任务模板自动递增编号，不覆盖旧模板。
 11. 索引功能只读取视频账号源目录；删除仅限快捷方式索引目录顶层带 `[DoukIndex]` 标记的 `.lnk`。
 
-## 默认正式路径
+## 配置本机路径
 
-```text
-下载引擎：F:\DouK-Downloader_Custom_50_150\DouK-Downloader_Windows_X64_20260626\main.exe
-视频目录：F:\DouK-Downloader
-索引目录：F:\Douk videos
-运行目录：F:\DouK-Manager
-```
-
-所有路径都可以在管理器设置页面修改。正式 `Volume` 路径由下载引擎路径推导，不能单独指向另一份主档。
+在「设置」中选择引擎 EXE、视频账号目录、索引目录和需要迁移的旧截图目录。正式 `Volume` 由引擎 EXE 路径推导，路径规则见上方引擎接入说明。Manager 的任务模板、日志和更新记录保存在其应用目录。
 
 ## 账号表达式示例
 
@@ -258,17 +252,16 @@ python -B -X utf8 tests/run_suite.py
 
 ## Windows 便携版构建
 
-仓库包含 `.github/workflows/build-windows.yml`。当前 V0.1.7 候选沿用已验证的 `develop` 集成流程：
+[Windows 工作流](.github/workflows/build-windows.yml) 使用 Python 3.12 和 PyInstaller 构建 Manager。
 
-1. PR 事件只运行 `Test` 作业，在 Windows + Python 3.12 上运行全量 unittest；
-2. PR 合并后的 `develop` push 才运行 `Windows portable package` 正式打包；
-3. 正式打包同时生成 ZIP 和 SHA-256 校验文件的 Artifact；
-4. 核验 ZIP 后解压到隔离目录，再双击 `DouKManager.exe`。
+1. PR 事件运行 `Test` 作业，在 Windows 上执行 unittest。
+2. 符合触发条件的 `develop` push 或手动运行工作流时，测试通过后进入 `Windows portable package` 作业。
+3. 打包生成 ZIP 和 SHA-256 校验文件。核验 ZIP 后解压到隔离目录，再运行 `DouKManager.exe`。
 
 Artifact 名称格式为 `DouK-Manager_Windows_X64-v0.1.7-<ref>-run-<run>-<sha>`。
-当前只完成本地身份和文档收口，未触发 portable package。是否 push、创建 PR、运行正式构建、创建 Tag 或 GitHub Release，
-必须等最终完整回归和前台整体验收通过后由版本级 E 单独授权；`main` 和 `develop` 当前保持不变。
-最终 GitHub 分支名称必须为 `feature/v0.1.7-final`；不得以当前本地候选分支名代替。
+本轮已实测的 Windows X64 便携包为构建 #128，构建提交为 `15a33462d95ddcf019cc88188254130d716813ce`。从 GitHub Artifacts 下载的外层 ZIP 的 SHA-256 为 `9e0830588a9f76c4da493e4718fa0f7ee923d7c7f432f18ac6087437716ad8c8`。[构建 #128](https://github.com/loner913/DouK-Manager/actions/runs/48807386318)
+PR #14 以 `develop` 为目标。合并后工作流会重新自检并打包，用该次构建记录核对新 ZIP 的 SHA-256，用包内 `BUILD-INFO.txt` 核对源码提交。[PR #14](https://github.com/loner913/DouK-Manager/pull/14)
+
 编译产物、运行数据和正式账号资料都不会写入源码仓库。
 
 ## v0.1.0 稳定版

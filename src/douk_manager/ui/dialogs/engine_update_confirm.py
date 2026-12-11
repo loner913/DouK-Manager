@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import (
-    QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
+    QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
     QScrollArea, QVBoxLayout, QWidget,
 )
 
+from douk_manager.config import EngineLayout
 from douk_manager.ui.icons import vector_icon
 from douk_manager.ui.theme.theme_manager import ThemeMode
 from douk_manager.ui.theme.tokens import LIGHT_THEME
@@ -20,6 +21,10 @@ def _text(value: str, name: str, parent: QWidget) -> QLabel:
     label.setTextFormat(Qt.TextFormat.PlainText)
     label.setWordWrap(True)
     label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+    if name in {"filename", "outcome", "detailText", "path", "notice"}:
+        # Long paths and hashes must wrap within the scroll area's viewport.
+        label.setMinimumWidth(0)
+        label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
     return label
 
 
@@ -89,14 +94,33 @@ class EngineUpdateConfirmDialog(QDialog):
             "muted", package,
         ))
         body.addWidget(package)
+        layout = getattr(preview, "layout", EngineLayout.LEGACY_INTERNAL)
+        sibling = getattr(layout, "value", layout) == EngineLayout.SIBLING_VOLUME.value
+        exe_name = str(getattr(preview, "exe_name", None) or "main.exe")
+        entries = tuple(getattr(preview, "program_entries", ()) or ())
+        if sibling:
+            outcome_rows = [
+                ("本次替换", f"{exe_name} 与同级程序文件"),
+                ("替换范围", f"共 {len(entries)} 项：{'、'.join(entries)}"),
+                ("保留数据", "同级 Volume 原地保留；主档、设置、数据库和 A 编号不变"),
+            ]
+        else:
+            outcome_rows = [
+                ("本次替换", "main.exe 与 _internal 程序文件"),
+                ("保留数据", "主档、设置、数据库和 A 编号不变"),
+            ]
+        engine_exe = getattr(paths, "engine_exe", None)
+        volume = getattr(paths, "volume", None)
+        if engine_exe is not None:
+            outcome_rows.append(("当前引擎", str(engine_exe)))
+        if volume is not None:
+            outcome_rows.append(("正式 Volume", str(volume)))
+        outcome_rows.append(("备份保障", "先完整备份 Volume，旧引擎可回退"))
+
         outcomes = QGridLayout()
         outcomes.setHorizontalSpacing(18)
         outcomes.setVerticalSpacing(14)
-        for row, (key, value) in enumerate((
-            ("本次替换", "main.exe 与 _internal 程序文件"),
-            ("保留数据", "主档、设置、数据库和 A 编号不变"),
-            ("备份保障", "先完整备份 Volume，旧引擎可回退"),
-        )):
+        for row, (key, value) in enumerate(outcome_rows):
             outcomes.addWidget(_text(key, "key", content), row, 0)
             outcomes.addWidget(_text(value, "outcome", content), row, 1)
         outcomes.setColumnStretch(1, 1)
@@ -129,7 +153,7 @@ class EngineUpdateConfirmDialog(QDialog):
         for row, (key, value) in enumerate((
             ("归档 SHA-256", preview.archive_sha256),
             ("包内根目录", preview.package_prefix),
-            ("main.exe 大小", f"{preview.main_exe_bytes / 1024 / 1024:.1f} MB"),
+            (f"{exe_name} 大小", f"{preview.main_exe_bytes / 1024 / 1024:.1f} MB"),
         )):
             fields.addWidget(_text(key, "caption", self.details), row, 0)
             fields.addWidget(_text(value, "detailText", self.details), row, 1)
@@ -137,8 +161,15 @@ class EngineUpdateConfirmDialog(QDialog):
         rows.addLayout(fields)
         rows.addWidget(_text("数据保护说明", "section", self.details))
         rows.addWidget(_text(
-            "settings_master.json、settings.json、DouK-Downloader.db 通过移动保留；"
-            "A 编号与账号主档内容不变，更新前后校验 SHA-256 与数据库一致性。",
+            (
+                "settings_master.json、settings.json、DouK-Downloader.db 留在同级 Volume，不移动、不覆盖；"
+                "A 编号与账号主档内容不变，更新前后校验 SHA-256 与数据库一致性。"
+            )
+            if sibling
+            else (
+                "settings_master.json、settings.json、DouK-Downloader.db 通过移动保留；"
+                "A 编号与账号主档内容不变，更新前后校验 SHA-256 与数据库一致性。"
+            ),
             "detailText", self.details,
         ))
         for title, path in (

@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import sys
 from dataclasses import asdict, dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,38 @@ DEFAULT_ENGINE_EXE = (
     "F:\\DouK-Downloader_Custom_50_150\\"
     "DouK-Downloader_Windows_X64_20260626\\main.exe"
 )
+
+# The two packaged download-engine layouts the manager can drive.
+LEGACY_ENGINE_EXE_NAME = "main.exe"
+SIBLING_ENGINE_EXE_NAME = "DouK-Downloader.exe"
+
+
+class EngineLayout(str, Enum):
+    """Where a packaged download engine keeps its program files and Volume."""
+
+    # PyInstaller packages: <root>\main.exe, data in <root>\_internal\Volume.
+    LEGACY_INTERNAL = "legacy_internal"
+    # cx_Freeze packages (upstream 5.8): <root>\DouK-Downloader.exe, data in
+    # <root>\Volume.  The engine derives its root from sys.executable's folder.
+    SIBLING_VOLUME = "sibling_volume"
+
+
+def detect_engine_layout(engine_exe: Path) -> EngineLayout:
+    """Decide which Volume rule the selected engine follows.
+
+    The two known executable names settle it without touching the disk, so a
+    path that is typed but not installed yet still resolves predictably.  Any
+    other name falls back to the PyInstaller marker directory ``_internal``.
+    """
+
+    name = engine_exe.name.casefold()
+    if name == LEGACY_ENGINE_EXE_NAME.casefold():
+        return EngineLayout.LEGACY_INTERNAL
+    if name == SIBLING_ENGINE_EXE_NAME.casefold():
+        return EngineLayout.SIBLING_VOLUME
+    if (engine_exe.parent / "_internal").is_dir():
+        return EngineLayout.LEGACY_INTERNAL
+    return EngineLayout.SIBLING_VOLUME
 
 
 def project_root() -> Path:
@@ -98,6 +131,7 @@ class ManagedPaths:
     database: Path
     video_root: Path
     index_root: Path
+    engine_layout: EngineLayout = EngineLayout.LEGACY_INTERNAL
 
     @classmethod
     def from_config(cls, config: AppConfig, root: Path | None = None) -> "ManagedPaths":
@@ -105,7 +139,12 @@ class ManagedPaths:
         data = app_root / "Data"
         engine_exe = Path(config.engine_exe)
         engine_root = engine_exe.parent
-        volume = engine_root / "_internal" / "Volume"
+        engine_layout = detect_engine_layout(engine_exe)
+        volume = (
+            engine_root / "Volume"
+            if engine_layout is EngineLayout.SIBLING_VOLUME
+            else engine_root / "_internal" / "Volume"
+        )
         collector_data = data / "Collector"
         logs = app_root / "Logs"
         return cls(
@@ -138,6 +177,7 @@ class ManagedPaths:
             database=volume / "DouK-Downloader.db",
             video_root=Path(config.video_root),
             index_root=Path(config.index_root),
+            engine_layout=engine_layout,
         )
 
     def ensure_manager_directories(self) -> None:

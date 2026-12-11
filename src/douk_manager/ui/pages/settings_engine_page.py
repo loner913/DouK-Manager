@@ -407,7 +407,8 @@ def build_settings_page(owner, *, rollback_table_factory) -> QWidget:
     page = QWidget()
     layout = QVBoxLayout(page)
     warning = QLabel(
-        "正式 Volume 始终由 main.exe 所在目录推导，不能单独选择另一份数据库或主档。"
+        "正式 Volume 始终由所选下载引擎 EXE 推导：DouK-Downloader.exe 取同级 Volume，"
+        "旧版 main.exe 取 _internal\\Volume；不能单独选择另一份数据库或主档。"
         "Startup 自动快照保存三个 Volume 文件和三个观察 Data 文件，最多保留 20 份；"
         "只有手动完整备份和下载引擎更新前才复制整个 Volume。"
     )
@@ -427,7 +428,7 @@ def build_settings_page(owner, *, rollback_table_factory) -> QWidget:
     ):
         owner._mark_path_widget(edit)
     entries = (
-        ("下载引擎 main.exe", owner.engine_edit, owner._browse_engine),
+        ("下载引擎 EXE", owner.engine_edit, owner._browse_engine),
         ("视频账号目录", owner.video_edit, lambda: owner._browse_dir(owner.video_edit)),
         ("索引目录", owner.index_edit, lambda: owner._browse_dir(owner.index_edit)),
         ("旧截图目录（仅迁移）", owner.old_screenshot_edit, lambda: owner._browse_dir(owner.old_screenshot_edit)),
@@ -439,6 +440,15 @@ def build_settings_page(owner, *, rollback_table_factory) -> QWidget:
         button.clicked.connect(callback)
         owner._mark_path_widget(button)
         grid.addWidget(button, row, 2)
+    registration_hint = QLabel("第一次接入 5.8 时，核对原始 ZIP 和已解压的程序文件。")
+    registration_hint.setWordWrap(True)
+    owner.engine_registration_button = owner._mark_path_widget(
+        declare_button_role(QPushButton("首次登记 5.8 引擎"), 'secondary')
+    )
+    owner.engine_registration_button.setAccessibleDescription(registration_hint.text())
+    owner.engine_registration_button.clicked.connect(owner._register_engine_installation)
+    grid.addWidget(registration_hint, len(entries), 0, 1, 2)
+    grid.addWidget(owner.engine_registration_button, len(entries), 2)
     layout.addWidget(box)
 
     startup_box = QGroupBox("Startup 观察数据恢复")
@@ -559,8 +569,8 @@ def build_settings_page(owner, *, rollback_table_factory) -> QWidget:
             "换下时间",
             "来源",
             "来源包名",
-            "main.exe 大小",
-            "main.exe SHA-256",
+            "主程序大小",
+            "主程序 SHA-256",
             "备注",
             "状态",
         )

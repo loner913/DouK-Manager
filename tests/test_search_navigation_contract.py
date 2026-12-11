@@ -95,7 +95,7 @@ class SearchNavigationContractTests(unittest.TestCase):
         self.assertEqual(len({b.subtitle for b in choosers}), len(choosers))
         self.assertTrue(all("操作 " not in b.subtitle for b in choosers))
         self.assertTrue(all(not re.search(r"(?:^| · )操作 [0-9]+(?:$| · )", b.subtitle) for b in buttons))
-        for field in ("下载引擎 main.exe", "视频账号目录", "索引目录", "旧截图目录", "新下载引擎 ZIP"):
+        for field in ("下载引擎 EXE", "视频账号目录", "索引目录", "旧截图目录", "新下载引擎 ZIP"):
             self.assertTrue(any(field in b.subtitle for b in choosers), field)
         target = next(b for b in buttons if "按顺序运行已选" in b.title)
         clicked = Mock()

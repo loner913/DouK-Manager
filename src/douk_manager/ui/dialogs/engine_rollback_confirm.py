@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QSizePolicy, QTextEdit, QToolButton, QVBoxLayout, QWidget,
 )
 
+from douk_manager.config import EngineLayout
 from douk_manager.ui.icons import vector_icon
 from douk_manager.ui.theme.theme_manager import ThemeMode
 from douk_manager.ui.theme.tokens import LIGHT_THEME
@@ -85,6 +86,9 @@ class EngineRollbackConfirmDialog(QDialog):
         self.details_button = None
         self.details = None
         item = preview.point
+        exe_name = str(getattr(item, "exe_name", None) or "main.exe")
+        layout = getattr(item, "layout", EngineLayout.LEGACY_INTERNAL)
+        sibling = getattr(layout, "value", layout) == EngineLayout.SIBLING_VOLUME.value
         if unverified:
             warning_card = QFrame(content)
             warning_card.setObjectName("rollbackUnverifiedWarning")
@@ -94,7 +98,10 @@ class EngineRollbackConfirmDialog(QDialog):
             warning_fields.addWidget(_label("不建议回退", "rollbackWarningHeading", warning_card))
             warning_fields.addWidget(_label("该回退点缺少安装清单，无法核对与已安装版本的一致性。", "rollbackWarningReason", warning_card))
             body.addWidget(warning_card)
-            self._card(body, content, "程序预检结果", "已确认 main.exe、_internal 存在且 _internal 内不含 Volume。")
+            if sibling:
+                self._card(body, content, "程序预检结果", f"已确认 {exe_name} 存在、同级程序项不含 Volume。")
+            else:
+                self._card(body, content, "程序预检结果", "已确认 main.exe、_internal 存在且 _internal 内不含 Volume。")
             body.addWidget(_label("回退记录将保存本次实际读取的哈希、大小与来源目录。", "rollbackMuted", content))
             body.addWidget(_label("仍然回退？（不建议）", "rollbackOutcome", content))
         else:
@@ -102,6 +109,21 @@ class EngineRollbackConfirmDialog(QDialog):
             self._card(body, content, "将应用 1 个回退点，替换引擎程序",
                        f"安装时间 / 目录标记：{installation}\n来源：{item.archive_name or '无记录'}")
             body.addWidget(_label("正式 Volume 不会被替换，也不会回到旧状态。", "rollbackNotice", content))
+            if sibling:
+                replace = tuple(getattr(preview, "replace_entries", ()) or ())
+                restore = tuple(getattr(preview, "restore_entries", ()) or ())
+                self._card(body, content, "替换范围 · 仅程序文件",
+                           f"换下 {len(replace)} 项：{'、'.join(replace) or '无'}\n恢复 {len(restore)} 项：{'、'.join(restore) or '无'}")
+            else:
+                self._card(body, content, "替换范围 · 仅程序文件", "main.exe 与 _internal；正式 Volume 不参与替换。")
+            actual = []
+            engine_exe = getattr(paths, "engine_exe", None)
+            if engine_exe is not None:
+                actual.append(f"当前引擎：{engine_exe}")
+            actual.append(f"正式 Volume：{preview.volume_path}")
+            self._card(body, content, "实际路径", "\n".join(actual))
+            self._card(body, content, "数据快照不随回退恢复",
+                       "回退只替换程序文件，不写回任何数据备份；恢复数据须另行单独确认，不在本回退内进行。")
             self._card(body, content, "数据备份 · 完整 Volume", "回退前创建完整备份；BeforeEngineRollback 类别保留最近 2 份。")
             self._card(body, content, "引擎历史 · 被换下的程序", "保存在 EngineSuperseded，不受上述两份数据备份轮换规则影响。")
             self.details_button = QToolButton(content)
@@ -122,9 +144,11 @@ class EngineRollbackConfirmDialog(QDialog):
             self.details.setFixedHeight(168)
             self.details.setPlainText(
                 f"所选回退点：\n{item.directory}\n\n"
-                f"目标 main.exe SHA-256：\n{item.main_exe_sha256 or '无清单，未核对'}\n\n"
-                f"当前 main.exe SHA-256：\n{preview.current_main_sha256}\n\n"
-                f"预计数据备份分类目录（保留最近 2 份）：\n{paths.backups / 'BeforeEngineRollback'}\n\n"
+                f"目标 {exe_name} SHA-256：\n{item.main_exe_sha256 or '无清单，未核对'}\n\n"
+                f"当前 {exe_name} SHA-256：\n{preview.current_main_sha256}\n\n"
+                + (f"当前引擎：\n{engine_exe}\n" if engine_exe is not None else "")
+                + f"正式 Volume：\n{preview.volume_path}\n\n"
+                + f"预计数据备份分类目录（保留最近 2 份）：\n{paths.backups / 'BeforeEngineRollback'}\n\n"
                 f"预计被换下引擎的保存目录（与数据备份独立）：\n{paths.updates / 'EngineSuperseded'}\n\n"
                 "执行时创建时间戳子目录；本确认框不会提前创建备份。实际路径见成功回执。\n\n"
                 "正式 Volume 保持当前状态，不留在成功后的引擎历史目录中。历史程序可在设置 → 历史引擎回退中选择并预检；"
