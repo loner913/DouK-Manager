@@ -99,6 +99,7 @@ from douk_manager.core.engine_update import (
     RollbackIntegrity,
     rollback_can_apply,
 )
+from douk_manager.config import EngineLayout
 from douk_manager.core.log_stats import (
     ENDPOINTS,
     FIELD_PRESENCE,
@@ -1288,6 +1289,77 @@ class TaskTemplateList(QListWidget):
             )
 
 
+def _engine_exe_name(value: object) -> str:
+    """Executable a preview/result/point talks about; legacy objects say main.exe."""
+
+    return str(getattr(value, "exe_name", None) or "main.exe")
+
+
+def _is_sibling_layout(value: object) -> bool:
+    """True for the cx_Freeze layout (DouK-Downloader.exe with a sibling Volume)."""
+
+    layout = getattr(value, "layout", None)
+    return getattr(layout, "value", layout) == EngineLayout.SIBLING_VOLUME.value
+
+
+def _sibling_update_scope_lines(result: object, paths: object) -> list[str]:
+    """Read-only preview lines for a cx_Freeze package; legacy output is unchanged."""
+
+    if not _is_sibling_layout(result):
+        return []
+    entries = tuple(getattr(result, "program_entries", ()) or ())
+    lines = [
+        "更新包布局：DouK-Downloader.exe 与同级程序文件，不含 _internal",
+        f"本次替换范围（{len(entries)} 项）：{'、'.join(entries)}",
+    ]
+    engine_exe = getattr(paths, "engine_exe", None)
+    if engine_exe is not None:
+        lines.append(f"当前引擎：{engine_exe}")
+    lines.append(
+        f"正式 Volume：{getattr(paths, 'volume', None) or '（未识别）'}"
+        "（同级保留，不移动、不覆盖）"
+    )
+    return lines
+
+
+def _sibling_update_result_lines(result: object) -> list[str]:
+    if not _is_sibling_layout(result):
+        return []
+    entries = tuple(getattr(result, "replaced_entries", ()) or ())
+    return [
+        f"已替换程序项（{len(entries)} 项）：{'、'.join(entries)}",
+        "同级 Volume：未移动、未覆盖。",
+    ]
+
+
+def _sibling_rollback_scope_lines(preview: object) -> list[str]:
+    """Read-only preview lines for rolling back a cx_Freeze install."""
+
+    if not _is_sibling_layout(getattr(preview, "point", preview)):
+        return []
+    replace = tuple(getattr(preview, "replace_entries", ()) or ())
+    restore = tuple(getattr(preview, "restore_entries", ()) or ())
+    return [
+        f"本次换下（{len(replace)} 项）：{'、'.join(replace) or '无'}",
+        f"恢复为（{len(restore)} 项）：{'、'.join(restore) or '无'}",
+        f"正式 Volume：{getattr(preview, 'volume_path', None) or '（未识别）'}"
+        "（同级，不移动、不覆盖）",
+        "数据快照不随回退恢复。",
+    ]
+
+
+def _sibling_rollback_result_lines(result: object) -> list[str]:
+    if not _is_sibling_layout(result):
+        return []
+    replaced = tuple(getattr(result, "replaced_entries", ()) or ())
+    restored = tuple(getattr(result, "restored_entries", ()) or ())
+    return [
+        f"已换下程序项（{len(replaced)} 项）：{'、'.join(replaced)}",
+        f"已恢复程序项（{len(restored)} 项）：{'、'.join(restored)}",
+        "同级 Volume：未移动、未覆盖；数据快照未恢复。",
+    ]
+
+
 class EngineRollbackTable(QTableWidget):
     """Clear the rollback target once keyboard focus leaves the table."""
 
@@ -1590,6 +1662,13 @@ class MainWindow(QMainWindow):
             self._set_activity_gate(widget, dangerous_enabled, startup_explanation)
         for widget in self._path_widgets:
             self._set_activity_gate(widget, path_enabled, startup_explanation)
+        registration = getattr(self, "engine_registration_button", None)
+        paths = getattr(self.controller, "paths", None)
+        if registration is not None and getattr(paths, "engine_layout", None) is not EngineLayout.SIBLING_VOLUME:
+            self._set_activity_gate(registration, False, GateReason(
+                "首次登记适用于 5.8 同级布局。",
+                "请在正式路径中选择已解压的 DouK-Downloader.exe 并保存。",
+            ))
         for widget in self._diagnostic_widgets:
             self._set_activity_gate(widget, diagnostic_enabled, startup_explanation)
         for widget in self._safe_widgets:
@@ -7497,6 +7576,61 @@ class MainWindow(QMainWindow):
         if selected:
             self.engine_edit.setText(selected)
 
+    def _register_engine_installation(self) -> None:
+        if self.controller.startup_state not in (StartupState.READY, StartupState.DEGRADED_READ_ONLY):
+            return
+        engine_exe = self.controller.paths.engine_exe.resolve()
+        if Path(self.engine_edit.text().strip()).resolve() != engine_exe:
+            self._replace_info(self.settings_output, "请先保存下载引擎路径，再登记此安装。")
+            return
+        selected, _ = QFileDialog.getOpenFileName(
+            self, "选择解压这套 5.8 引擎使用的原始 ZIP", str(engine_exe.parent), "ZIP 压缩包 (*.zip)"
+        )
+        if not selected:
+            return
+        archive = Path(selected)
+        digest, accepted = QInputDialog.getText(
+            self,
+            "核验原始引擎 ZIP",
+            f"{archive.name}\n请粘贴这份 ZIP 在可信构建记录中的 SHA-256 校验码。",
+        )
+        if not accepted:
+            return
+
+        spec = TaskSpec(
+            task_type="engine_registration",
+            display_name="登记 5.8 引擎安装",
+            resource_keys=frozenset({"engine_files", "settings"}),
+            deduplicate_key="engine_registration",
+            cancellable=True,
+            close_policy=ClosePolicy.CANCEL,
+            dynamic_cancellation=True,
+        )
+
+        def show_result(result) -> None:
+            from douk_manager.ui.pages.settings_engine_page import show_settings_notice
+            title = "已有的 5.8 引擎登记核对通过" if result.already_registered else "5.8 引擎首次登记完成"
+            explanation = f"已核对 {result.file_count} 个文件，共 {len(result.program_entries)} 个程序项。"
+            self._replace_info(
+                self.settings_output,
+                title,
+                str(result.engine_exe),
+                explanation,
+                f"ZIP SHA-256  {result.archive_sha256}",
+                f"归属记录  {result.record_path}",
+            )
+            show_settings_notice(self.settings_output, "success", title, explanation)
+
+        self._submit_background(
+            spec,
+            lambda context: self.controller.register_engine_installation(
+                archive, digest, engine_exe=engine_exe, context=context
+            ),
+            output=self.settings_output,
+            buttons=(self.engine_registration_button,),
+            on_success=show_result,
+        )
+
     def _browse_engine_update(self) -> None:
         selected, _ = QFileDialog.getOpenFileName(
             self,
@@ -7535,8 +7669,9 @@ class MainWindow(QMainWindow):
                 f"包内根目录：{result.package_prefix}",
                 f"文件数：{result.file_count}",
                 f"解压大小：{result.uncompressed_bytes / 1024 / 1024:.1f} MB",
-                f"main.exe：{result.main_exe_bytes / 1024 / 1024:.1f} MB",
+                f"{_engine_exe_name(result)}：{result.main_exe_bytes / 1024 / 1024:.1f} MB",
                 f"包内 Volume：{packaged_volume}",
+                *_sibling_update_scope_lines(result, self.controller.paths),
                 "当前正式 Volume 尚未修改。",
             )
             from douk_manager.ui.pages.settings_engine_page import show_settings_notice
@@ -7622,13 +7757,15 @@ class MainWindow(QMainWindow):
         )
 
         def show_result(result: object) -> None:
+            exe_name = _engine_exe_name(result)
             self._replace_info(
                 self.settings_output,
                 "下载引擎安全更新完成。",
                 f"更新前永久备份：{result.backup_path}",
                 f"旧引擎回退目录：{result.rollback_path}",
-                f"旧 main.exe：{result.old_main_sha256}",
-                f"新 main.exe：{result.new_main_sha256}",
+                f"旧 {exe_name}：{result.old_main_sha256}",
+                f"新 {exe_name}：{result.new_main_sha256}",
+                *_sibling_update_result_lines(result),
                 "settings_master.json：哈希一致",
                 "settings.json：哈希一致",
                 "DouK-Downloader.db：哈希一致且 quick_check=ok",
@@ -7737,7 +7874,7 @@ class MainWindow(QMainWindow):
                     else:
                         item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                     if column == 4 and observed_hash:
-                        tooltips.append(f"main.exe SHA-256：{observed_hash}")
+                        tooltips.append(f"{_engine_exe_name(point)} SHA-256：{observed_hash}")
                     if column == 6:
                         tooltips.append(status)
                     if decision.gate is RollbackApplyGate.REJECTED:
@@ -7897,15 +8034,26 @@ class MainWindow(QMainWindow):
 
         def show_preview(preview: object) -> None:
             item = preview.point
+            exe_name = _engine_exe_name(item)
+            sibling = _is_sibling_layout(item)
             messages = [
                 f"回退点状态：{item.integrity.value}",
-                f"目标 main.exe SHA-256：{item.main_exe_sha256 or '无清单，未核对'}",
-                f"当前 main.exe SHA-256：{preview.current_main_sha256}",
+                f"目标 {exe_name} SHA-256：{item.main_exe_sha256 or '无清单，未核对'}",
+                f"当前 {exe_name} SHA-256：{preview.current_main_sha256}",
                 f"正式 Volume 不会被替换：{'是' if preview.volume_stays else '否'}",
             ]
+            if sibling:
+                messages.extend(_sibling_rollback_scope_lines(preview))
             if item.integrity is RollbackIntegrity.NO_MANIFEST:
                 messages.extend(
                     (
+                        f"{exe_name}：存在",
+                        "同级 Volume：不存在",
+                        item.reject_reason,
+                        "无法核对与已安装版本的一致性。",
+                    )
+                    if sibling
+                    else (
                         "main.exe：存在",
                         "_internal：存在",
                         "_internal/Volume：不存在",
@@ -8048,8 +8196,9 @@ class MainWindow(QMainWindow):
                 first,
                 f"回退前完整备份：{result.backup_path}",
                 f"被换下引擎：{result.superseded_path}",
-                f"实际恢复 main.exe SHA-256：{result.restored_main_sha256}",
+                f"实际恢复 {_engine_exe_name(result)} SHA-256：{result.restored_main_sha256}",
                 f"来源目录：{result.source_directory}",
+                *_sibling_rollback_result_lines(result),
             )
 
         self._submit_background(

@@ -27,6 +27,7 @@ from douk_manager.core.engine import (
     ProcessProbeState,
 )
 from douk_manager.core.engine_update import (
+    EngineOwnershipRegistration,
     EnginePackagePreview,
     EngineRollbackPoint,
     EngineRollbackPreview,
@@ -1352,6 +1353,32 @@ class ManagerController:
         self.startup_state = StartupState.DEGRADED_READ_ONLY
         self.read_only_reason = "Startup 观察数据已恢复，等待重新执行启动安全检查。"
         self.logger.info("Startup 观察数据恢复完成，等待重新执行启动安全检查：%s", snapshot)
+
+    def register_engine_installation(
+        self,
+        archive: Path,
+        expected_sha256: str,
+        *,
+        engine_exe: Path,
+        context: OperationContext | None = None,
+    ) -> EngineOwnershipRegistration:
+        # A fresh engine may not have produced Volume yet. Registration only
+        # writes the Manager's own program ownership record.
+        state = self._current_startup_state()
+        if state not in (StartupState.READY, StartupState.DEGRADED_READ_ONLY):
+            raise ControllerError(f"首次登记引擎不可用：当前状态为 {state.value}。")
+        if getattr(self, "instance_session_error", "") or not self._manager_session_is_valid():
+            raise ControllerError("当前管理器会话无效，不能登记引擎程序文件。")
+        self.require_download_lifecycle_idle()
+        service = self.engine_updates
+        if service.paths.engine_exe.resolve() != engine_exe.resolve():
+            raise ControllerError("已保存的引擎路径发生变化，请重新选择本次登记的 ZIP。")
+        result = service.register_installation(archive, expected_sha256, context=context)
+        self.logger.info(
+            "5.8 引擎首次登记核对通过：EXE=%s；ZIP SHA-256=%s；文件=%s；归属记录=%s",
+            result.engine_exe, result.archive_sha256, result.file_count, result.record_path,
+        )
+        return result
 
     def preview_engine_update(
         self,

@@ -911,7 +911,7 @@ def build_queue_page(owner, *, task_list_factory) -> QWidget:
     label = QLabel(
         "这里列出的是可反复使用的任务模板，不是历史记录。请勾选模板；激活或运行时，"
         "管理器会先备份，再将它复制为下载器唯一读取的正式 settings.json。任何时候只"
-        "启动一个 main.exe，共用唯一 DouK-Downloader.db。自动模式使用 "
+        "启动一个下载引擎主程序，共用唯一 DouK-Downloader.db。自动模式使用 "
         "run_command = 5 1 1 Q，会直接进入抖音批量账号下载。"
     )
     label.setWordWrap(True)

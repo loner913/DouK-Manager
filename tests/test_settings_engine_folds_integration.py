@@ -1,8 +1,11 @@
 """Original settings operation callbacks stay independent of fold visibility."""
+from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from douk_manager.config import EngineLayout
 from douk_manager.core.engine_update import RollbackIntegrity
 from douk_manager.startup import StartupState
 from tests.test_cross_page_table_width import rollback_point
@@ -19,6 +22,35 @@ def ready(window):
 
 
 class SettingsEngineFoldsIntegrationTests(unittest.TestCase):
+    def test_first_registration_uses_the_saved_engine_and_a_trusted_zip(self):
+        with overview_window() as window:
+            ready(window)
+            self.assertFalse(window.engine_registration_button.isEnabled())
+
+            exe = window.controller.paths.engine_exe.with_name("DouK-Downloader.exe")
+            window.controller.paths = replace(
+                window.controller.paths,
+                engine_exe=exe,
+                engine_layout=EngineLayout.SIBLING_VOLUME,
+            )
+            window.engine_edit.setText(str(exe))
+            window.controller.startup_state = StartupState.DEGRADED_READ_ONLY
+            window._apply_action_gate()
+            self.assertTrue(window.engine_registration_button.isEnabled())
+
+            archive = exe.parent / "trusted.zip"
+            digest = "a" * 64
+            with patch("douk_manager.gui.QFileDialog.getOpenFileName", return_value=(str(archive), "")), \
+                 patch("douk_manager.gui.QInputDialog.getText", return_value=(digest, True)), \
+                 patch.object(window, "_submit_background") as submit, \
+                 patch.object(window.controller, "register_engine_installation") as register:
+                window.engine_registration_button.click()
+                submit.assert_called_once()
+                spec, action = submit.call_args.args
+                self.assertEqual(spec.resource_keys, frozenset({"engine_files", "settings"}))
+                action(None)
+                register.assert_called_once_with(Path(archive), digest, engine_exe=exe.resolve(), context=None)
+
     def test_install_keeps_independent_preview_then_original_C10_and_apply(self):
         with overview_window() as window:
             ready(window)
