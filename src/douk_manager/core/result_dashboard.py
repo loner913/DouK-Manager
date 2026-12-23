@@ -10,7 +10,7 @@ from pathlib import Path
 from threading import RLock
 from typing import TYPE_CHECKING, Literal
 
-from douk_manager.core.download_summary import AccountStatus
+from douk_manager.core.download_summary import AccountStatus, parse_account_note
 
 if TYPE_CHECKING:
     from douk_manager.operation import OperationContext
@@ -68,6 +68,7 @@ class DashboardAccountRow:
     a_number: int
     status: AccountStatus | str
     completed_with_anomaly: bool
+    work_note: str = ""
 
 
 @dataclass(frozen=True)
@@ -93,6 +94,8 @@ class ResultDashboardSnapshot:
     locator_method: str | None
     native_log_segments: tuple[DashboardNativeLogSegment, ...]
     account_rows: tuple[DashboardAccountRow, ...]
+    evidence_lines: tuple[str, ...] = ()
+    started_minimum: int | None = None
 
     def count_for(self, status: AccountStatus) -> int | None:
         return dict(self.main_status_counts).get(status)
@@ -379,6 +382,13 @@ def _snapshot_from_lines(
 
     planned_count = _value_int(lines, "计划账号：")
     started_count = _value_int(lines, "实际开始：")
+    minimum = _value_int(lines, "实际开始：至少 ")
+    unknown = _value_int(lines, "身份待核对：") or 0
+    conflicts = _value_int(lines, "统计冲突待核对：") or 0
+    known = _value_int(lines, "已确认身份：")
+    evidence = tuple(line for line in lines if line.startswith((
+        "已确认身份：", "身份待核对：", "统计冲突待核对：", "有新增的账号（含部分下载）：", "作品缺口：", "作品统计（"
+    )))
     counts = tuple(
         (status, _exact_label_int(lines, label)) for label, status in _COUNT_LABELS
     )
@@ -397,10 +407,15 @@ def _snapshot_from_lines(
             if marker and reason.strip():
                 _add_reason(reasons, reason.strip())
     reliable = account_summary is not None and not explicitly_unreliable
+    if unknown or conflicts or minimum is not None or (
+            known is not None and known != started_count):
+        reliable = False
+        if unknown:
+            _add_reason(reasons, f"{unknown} 个已开始账号身份待核对。")
 
     known_counts = [count for _, count in counts]
     if started_count is not None and all(count is not None for count in known_counts):
-        if started_count != sum(count for count in known_counts if count is not None):
+        if started_count != sum(count for count in known_counts if count is not None) + unknown + conflicts:
             reliable = False
             _add_reason(reasons, "实际开始数与六类主状态合计不一致。")
 
@@ -422,8 +437,12 @@ def _snapshot_from_lines(
                 _add_reason(reasons, f"有 {remainder} 个计划账号无法可靠归类。")
 
     row_status: dict[int, AccountStatus | str] = {}
+    notes: dict[int, str] = {}
     anomaly_numbers: set[int] = set()
     for line in lines:
+        if note := parse_account_note(line):
+            notes[note[0]] = note[1]
+            continue
         if line.startswith("附加状态：异常后完成（"):
             anomaly_numbers.update(_numbers_from_line(line))
             continue
@@ -439,14 +458,14 @@ def _snapshot_from_lines(
                 break
 
     details_marker = any(line == "账号明细版本：1" for line in lines)
-    details_complete = details_marker
+    details_complete = details_marker and not (unknown or conflicts or minimum is not None)
     expected_rows = None
     if (
         started_count is not None
         and pre_start_count is not None
         and not_started_count is not None
     ):
-        expected_rows = started_count + pre_start_count + not_started_count
+        expected_rows = started_count - unknown - conflicts + pre_start_count + not_started_count
     if details_marker and expected_rows is not None and len(row_status) != expected_rows:
         details_complete = False
         reliable = False
@@ -480,6 +499,7 @@ def _snapshot_from_lines(
             a_number=number,
             status=status,
             completed_with_anomaly=number in anomaly_numbers,
+            work_note=notes.get(number, ""),
         )
         for number, status in sorted(row_status.items())
     )
@@ -505,6 +525,8 @@ def _snapshot_from_lines(
         locator_method=locator_method,
         native_log_segments=tuple(segments),
         account_rows=rows,
+        evidence_lines=evidence,
+        started_minimum=minimum,
     )
 
 

@@ -90,7 +90,7 @@ class SettingsEngineFoldsLayoutTests(unittest.TestCase):
             self.assertEqual((window.settings_output.minimumHeight(), window.settings_output.maximumHeight(), window.settings_output.sizePolicy()), output_policy)
             self.assertTrue(window.settings_output.isVisible())
             self.assertGreater(window.settings_output.height(), 0)
-            self.assertGreaterEqual(update.header.height(), 88)
+            self.assertEqual(update.header.height(), 68)
             update.set_expanded(False); rollback.set_expanded(False); pump()
             self.assertEqual((update.height(), rollback.height()), before)
 
@@ -102,7 +102,7 @@ class SettingsEngineFoldsLayoutTests(unittest.TestCase):
             table = window.engine_rollback_table
             row_height = table.verticalHeader().defaultSectionSize()
             fonts = [c.font().toString() for c in (window.engine_update_zip, table)]
-            widths = [table.columnWidth(i) for i in (0, 1, 3, 4)]
+            widths = {}
             modes = [table.horizontalHeader().sectionResizeMode(i) for i in range(7)]
             for width, height in ((2560, 40), (1279, 32), (2560, 40)):
                 window.resize(width, 1400); pump()
@@ -114,10 +114,15 @@ class SettingsEngineFoldsLayoutTests(unittest.TestCase):
                     self.assertEqual(table.columnCount(), 7)
                     self.assertEqual(table.verticalHeader().defaultSectionSize(), row_height)
                     self.assertEqual([c.font().toString() for c in (window.engine_update_zip, table)], fonts)
-                    self.assertEqual([table.columnWidth(i) for i in (0, 1, 3, 4)], widths)
+                    actual = [table.columnWidth(i) for i in (0, 1, 3, 4)]
+                    self.assertEqual(actual, widths.setdefault(width, actual))
+                    available = table.viewport().width() if table.viewport().width() >= 960 else 0
+                    self.assertEqual(actual, [max(minimum, round(available * factor))
+                                               for minimum, factor in ((124, .15), (86, .13), (108, .12), (124, .14))])
+                    self.assertEqual(table.horizontalScrollBar().maximum(), 0)
                     self.assertEqual([table.horizontalHeader().sectionResizeMode(i) for i in range(7)], modes)
 
-    def test_applied_theme_preserves_approved_header_hierarchy_context_and_compact_hint(self):
+    def test_applied_theme_uses_b_header_hierarchy_tooltip_and_right_chevron(self):
         from PySide6.QtWidgets import QLabel
         with overview_window(populate=False) as window:
             window.navigate_to_page_label('设置')
@@ -130,19 +135,20 @@ class SettingsEngineFoldsLayoutTests(unittest.TestCase):
                 section = [label for label in page.findChildren(QLabel)
                            if label.property('settingsEngineText') == 'section']
                 self.assertEqual(len(section), 1)
-                self.assertEqual(section[0].font().pixelSize(), 20)
+                self.assertEqual(section[0].font().pixelSize(), 23)
                 self.assertTrue(section[0].font().bold())
                 for fold, context in ((update, '保留当前正式数据'), (rollback, '仅替换程序文件')):
-                    self.assertEqual(fold.title_label.font().pixelSize(), 18)
+                    self.assertEqual(fold.title_label.font().pixelSize(), 16)
                     self.assertTrue(fold.title_label.font().bold())
-                    self.assertEqual(fold.context_label.text(), context)
-                    self.assertEqual(fold.context_label.font().pixelSize(), 13)
-                    self.assertEqual((fold.hint.width(), fold.hint.height()), (60, 30))
+                    self.assertEqual(fold.header.toolTip(), context)
+                    self.assertEqual(fold.header.height(), 68)
+                    self.assertGreater(fold.arrow.x(), fold.header.width() - 60)
                     self.assertEqual((fold.boundary_glyph.width(), fold.boundary_glyph.height()), (20, 20))
                     fold.set_expanded(True); pump()
                     self.assertTrue(fold.boundary_glyph.isVisible())
                 text = '\n'.join(label.text() for label in page.findChildren(QLabel))
-                for required in ('两个区域可同时展开', '点击安装仍会重新预检，并弹出原确认框。',
+                self.assertIn('两个区域可同时展开', section[0].parentWidget().toolTip())
+                for required in ('设置    /    已保存的引擎路径', '点击安装仍会重新预检，并弹出原确认框。',
                                  '单击选择回退点；备注仍可双击编辑。', '长哈希与原因保留完整悬浮说明。',
                                  '不取消后台任务'):
                     self.assertIn(required, text)
@@ -180,7 +186,7 @@ class SettingsEngineFoldsLayoutTests(unittest.TestCase):
                 self.assertEqual([id(control) for control in controls], identities)
                 self.assertTrue(all(control.height() == 40 for control in controls))
 
-    def test_rollback_selected_row_and_empty_vertical_header_follow_each_theme(self):
+    def test_rollback_selected_row_badge_and_edge_follow_b_palette(self):
         from PySide6.QtCore import QPoint
         from PySide6.QtGui import QColor
         from douk_manager.core.engine_update import RollbackIntegrity
@@ -195,7 +201,7 @@ class SettingsEngineFoldsLayoutTests(unittest.TestCase):
                 (RollbackIntegrity.OK, RollbackIntegrity.NO_MANIFEST, RollbackIntegrity.HASH_MISMATCH)))
             table = window.engine_rollback_table
             original = (table.font().toString(), table.verticalHeader().defaultSectionSize(), table.columnCount())
-            for mode, expected in ((ThemeMode.LIGHT, '#CFE2FF'), (ThemeMode.DARK, '#234D78')):
+            for mode, expected in ((ThemeMode.LIGHT, '#EBF3FF'), (ThemeMode.DARK, '#142F50')):
                 window._modern_theme.set_mode(mode)
                 table.setCurrentCell(0, 0); table.setFocus(); pump()
                 image = table.viewport().grab().toImage()
@@ -205,11 +211,14 @@ class SettingsEngineFoldsLayoutTests(unittest.TestCase):
                 self.assertEqual(table.currentColumn(), 0)
                 self.assertTrue(table.hasFocus())
                 self.assertEqual(len(table.selectionModel().selectedRows()), 1)
-                header = table.verticalHeader()
-                lower = header.sectionViewportPosition(2) + header.sectionSize(2) + 12
-                self.assertLess(lower, header.height())
-                colour = header.grab().toImage().pixelColor(header.width() // 2, lower)
-                self.assertEqual(colour.name(), QColor(window._modern_theme.palette.surface_alt).name())
+                self.assertTrue(table.verticalHeader().isHidden())
+                self.assertFalse(table.showGrid())
+                self.assertEqual(table.rowHeight(0), 60)
+                self.assertEqual(table.horizontalHeader().height(), 40)
+                light = mode is ThemeMode.LIGHT
+                self.assertEqual(image.pixelColor(2, 22), QColor("#0B5FD8" if light else "#85BDFF"))
+                status = table.visualItemRect(table.item(0, 6))
+                self.assertEqual(image.pixelColor(status.x()+34, 23), QColor("#E7F7F0" if light else "#10362E"))
                 self.assertEqual((table.font().toString(), table.verticalHeader().defaultSectionSize(), table.columnCount()), original)
                 rollback.header.setFocus(); pump()
                 self.assertEqual(table.currentRow(), -1)

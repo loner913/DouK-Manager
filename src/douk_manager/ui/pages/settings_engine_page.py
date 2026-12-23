@@ -9,11 +9,13 @@ from ..widgets.buttons import declare_button_role
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QLayoutItem, QSizePolicy, QToolButton,
+    QFrame, QHBoxLayout, QLabel, QLayout, QLayoutItem, QSizePolicy, QToolButton,
     QVBoxLayout, QWidget,
 )
 
 from douk_manager.core.engine_update import RollbackApplyGate, rollback_can_apply
+from ..engine_style import EngineMark, HistoryDelegate
+from .engine_version_card import EngineVersionCard, label as engine_label, separator
 
 
 class _NoticeGlyph(QWidget):
@@ -177,16 +179,15 @@ class _FoldGlyph(QWidget):
                             Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
                             Qt.PenJoinStyle.RoundJoin))
         if self.kind == "chevron":
-            points = [(3, 7), (7, 11), (11, 7)] if self.expanded else [(5, 4), (9, 8), (5, 12)]
+            points = [(2, 12), (7, 7), (12, 12)] if self.expanded else [(2, 7), (7, 12), (12, 7)]
             painter.drawPolyline(QPolygonF([QPointF(x, y) for x, y in points]))
         elif self.kind == "update":
-            painter.drawLine(19, 24, 19, 11)
-            painter.drawPolyline(QPolygonF([QPointF(14, 16), QPointF(19, 11), QPointF(24, 16)]))
+            painter.drawLine(19, 9, 19, 22)
+            painter.drawPolyline(QPolygonF([QPointF(14, 17), QPointF(19, 22), QPointF(24, 17)]))
             painter.drawPolyline(QPolygonF([QPointF(11, 22), QPointF(11, 28), QPointF(27, 28), QPointF(27, 22)]))
         elif self.kind == "rollback":
-            painter.drawArc(11, 11, 17, 17, 20 * 16, -285 * 16)
-            painter.drawPolyline(QPolygonF([QPointF(10, 11), QPointF(10, 17), QPointF(16, 17)]))
-            painter.drawPolyline(QPolygonF([QPointF(19, 14), QPointF(19, 20), QPointF(23, 23)]))
+            painter.drawEllipse(10, 10, 18, 18)
+            painter.drawPolyline(QPolygonF([QPointF(19, 14), QPointF(19, 19), QPointF(23, 21)]))
         elif self.kind == "shield":
             painter.drawPolygon(QPolygonF([QPointF(x, y) for x, y in
                 ((10, 1), (17, 4), (17, 10), (14, 16), (10, 19), (6, 16), (3, 10), (3, 4))]))
@@ -216,6 +217,8 @@ class EngineMaintenanceFold(QFrame):
         self.setProperty("settingsEngineFold", True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         root = QVBoxLayout(self)
+        if kind == "rollback":
+            root.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
@@ -224,13 +227,12 @@ class EngineMaintenanceFold(QFrame):
         self.header.setCheckable(True)
         self.header.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.header.setAccessibleName(title)
-        self.header.setMinimumHeight(88)
+        self.header.setFixedHeight(68)
         self.header.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         line = QHBoxLayout(self.header)
-        line.setContentsMargins(20, 16, 20, 16)
+        line.setContentsMargins(20, 8, 28, 8)
         line.setSpacing(14)
         self.arrow = _FoldGlyph("chevron", self.header)
-        line.addWidget(self.arrow)
         line.addWidget(_FoldGlyph(kind, self.header))
         caption = QWidget(self.header)
         caption.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
@@ -242,28 +244,26 @@ class EngineMaintenanceFold(QFrame):
         captions.addWidget(self.title_label)
         captions.addWidget(self.subtitle_label)
         line.addWidget(caption, 1)
-        self.context_label = _text(context, self.header)
-        self.context_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        line.addWidget(self.context_label, 0, Qt.AlignmentFlag.AlignVCenter)
-        self.hint = _text("展开", self.header, "hint")
-        self.hint.setFixedSize(60, 30)
-        self.hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        line.addWidget(self.hint, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.header.setToolTip(context)
+        line.addWidget(self.arrow)
         root.addWidget(self.header)
 
         self.body = QWidget(self)
         self.body.setObjectName("settingsEngineFoldBody")
         body = QVBoxLayout(self.body)
+        if kind == "rollback":
+            body.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         body.setContentsMargins(20, 20, 20, 20)
         body.setSpacing(16)
         original.setParent(self.body)
         original.setProperty("settingsEngineOriginal", True)
+        original.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         body.addWidget(original)
         original.show()
         self.original = original
 
         boundary_frame = QFrame(self.body)
+        boundary_frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         boundary_frame.setObjectName("settingsEngineBoundary")
         boundary_layout = QHBoxLayout(boundary_frame)
         boundary_layout.setContentsMargins(14, 12, 14, 12)
@@ -288,7 +288,6 @@ class EngineMaintenanceFold(QFrame):
         self.body.setVisible(expanded)
         self.arrow.expanded = expanded
         self.arrow.update()
-        self.hint.setText("收起" if expanded else "展开")
         self.header.setAccessibleDescription("已展开，按空格或回车收起" if expanded else "已收起，按空格或回车展开")
         self.updateGeometry()
 
@@ -316,7 +315,9 @@ def _arrange_update(original: QWidget) -> None:
     line.addWidget(apply)
     line.addWidget(_text("点击安装仍会重新预检，并弹出原确认框。", actions, wrap=False))
     line.addStretch(1)
+    apply.setProperty("engineAction", "primary")
     grid.addWidget(actions, 1, 1, 1, 2)
+    grid.addWidget(original.version_card.candidate, 2, 1, 1, 2)
     original._settings_engine_inner_items = retained
 
 
@@ -339,6 +340,29 @@ def _arrange_rollback(original: QWidget) -> None:
     layout.setContentsMargins(0, 0, 0, 0)
     layout.setSpacing(12)
     table = layout.itemAt(1).widget()
+    layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+    table.setShowGrid(False)
+    table.setMouseTracking(True)
+    table.setItemDelegate(HistoryDelegate(table))
+    table.horizontalHeader().setFixedHeight(40)
+    table.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+    table.verticalHeader().setDefaultSectionSize(60)
+    table.verticalHeader().hide()
+    table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+    table.setFixedHeight(168)
+
+    def adjust_height():
+        table.setFixedHeight(48 + 60 * max(2, min(table.rowCount(), 5)))
+        if usage.text() == "尚未统计磁盘占用" or usage.text().endswith(" 个回退点"):
+            usage.setText(f"{table.rowCount()} 个回退点")
+
+    table.model().rowsInserted.connect(adjust_height)
+    table.model().rowsRemoved.connect(adjust_height)
+    buttons[0].setMinimumWidth(110)
+    buttons[2].setMinimumWidth(138)
+    buttons[3].setMinimumWidth(144)
+    buttons[3].setProperty("engineAction", "primary")
+    usage.setProperty("enginePart", "normal")
     table.setProperty("settingsEngineRollbackTable", True)
     help_row = QWidget(original)
     help_line = QHBoxLayout(help_row)
@@ -348,6 +372,30 @@ def _arrange_rollback(original: QWidget) -> None:
     help_line.addStretch(1)
     help_line.addWidget(_text("长哈希与原因保留完整悬浮说明。", help_row, wrap=False))
     layout.addWidget(help_row)
+    card = original.version_card
+    history = QHBoxLayout(card.history_bar)
+    history.setContentsMargins(16, 10, 16, 10)
+    history.setSpacing(14)
+    history.addWidget(EngineMark("clock", 22))
+    history.addWidget(engine_label("历史记录", "bold"))
+    history.addSpacing(38)
+    history.addWidget(card.history_summary, 1)
+    history.addWidget(card.history_toggle)
+    layout.addWidget(card.history_bar)
+    layout.addWidget(card.events)
+    selected = QGridLayout(card.selected_bar)
+    selected.setContentsMargins(2, 4, 12, 0)
+    selected.setVerticalSpacing(10)
+    selected.setHorizontalSpacing(18)
+    selected.addWidget(separator(), 0, 0, 1, 3)
+    selected.addWidget(card.selected_title, 1, 0)
+    selected.addWidget(card.selection, 1, 1, 1, 2)
+    selected.addWidget(card.package_title, 2, 0)
+    selected.addWidget(card.package_name, 2, 1)
+    selected.addWidget(card.point_toggle, 2, 2)
+    selected.setColumnStretch(1, 1)
+    layout.addWidget(card.selected_bar)
+    layout.addWidget(card.point_info)
     original._settings_engine_inner_items = retained
 
 
@@ -366,13 +414,14 @@ def add_engine_maintenance_folds(page: QWidget, root, update: QLayoutItem,
     heading_line = QHBoxLayout(section)
     heading_line.setContentsMargins(2, 4, 2, 0)
     heading_line.setSpacing(20)
-    captions = QVBoxLayout()
-    captions.setSpacing(4)
-    captions.addWidget(_text("引擎维护", section, "section"))
-    captions.addWidget(_text("需要时展开更新或回退。正式 Volume 仍沿用当前引擎所在目录。", section, wrap=True))
-    heading_line.addLayout(captions, 1)
-    heading_line.addWidget(_text("两个区域可同时展开", section), 0, Qt.AlignmentFlag.AlignVCenter)
+    section.setToolTip("两个区域可同时展开。正式 Volume 仍沿用当前引擎所在目录。")
+    heading_line.addWidget(_text("引擎维护", section, "section"), 1)
+    location = engine_label("设置    /    已保存的引擎路径", "key")
+    location.setWordWrap(False)
+    heading_line.addWidget(location)
+    update_widget.version_card.section_heading = section
     root.addWidget(section)
+    root.addWidget(update_widget.version_card)
     update_fold = EngineMaintenanceFold(
         page, update_widget, title="下载引擎更新", kind="update",
         subtitle="选择 ZIP，预检后确认安装", context="保留当前正式数据",
@@ -401,6 +450,7 @@ from PySide6.QtWidgets import QGroupBox
 from PySide6.QtWidgets import QHeaderView
 from PySide6.QtWidgets import QLineEdit
 from PySide6.QtWidgets import QPushButton
+from PySide6.QtWidgets import QSpinBox
 from PySide6.QtWidgets import QTextEdit
 
 def build_settings_page(owner, *, rollback_table_factory) -> QWidget:
@@ -491,8 +541,13 @@ def build_settings_page(owner, *, rollback_table_factory) -> QWidget:
 
     task_box = QGroupBox("下载与任务后续动作默认值")
     form = QFormLayout(task_box)
+    form.setVerticalSpacing(12)
+    form.setHorizontalSpacing(22)
     owner.setting_batch_accounts = owner._spin(1, 100000, owner.controller.config.batch_accounts)
     owner.setting_rest_seconds = owner._spin(0, 86400, owner.controller.config.rest_seconds)
+    for spin in (owner.setting_batch_accounts, owner.setting_rest_seconds):
+        spin.setProperty("engineDefault", True)
+        spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
     owner.setting_screenshot_mode = owner._post_combo(owner.controller.config.screenshot_post_mode)
     owner.setting_index_mode = owner._post_combo(owner.controller.config.index_post_mode)
     owner.setting_cleanup = QCheckBox("刷新索引后再次扫描并重试清理")
@@ -500,8 +555,17 @@ def build_settings_page(owner, *, rollback_table_factory) -> QWidget:
     owner.setting_cleanup.setToolTip(
         "刷新已自动清理；此选项会额外运行独立清理，用于复查或重试失败项。"
     )
-    form.addRow("每批账号数", owner.setting_batch_accounts)
-    form.addRow("暂停秒数", owner.setting_rest_seconds)
+    for key, spin, hint in (("每批账号数", owner.setting_batch_accounts, "1 – 100,000"),
+                            ("暂停秒数", owner.setting_rest_seconds, "0 – 86,400 秒")):
+        line = QHBoxLayout()
+        line.setSpacing(16)
+        line.addWidget(spin, 1)
+        limits = engine_label(hint)
+        limits.setMinimumWidth(120)
+        line.addWidget(limits)
+        caption = engine_label(key, "strong")
+        caption.setBuddy(spin)
+        form.addRow(caption, line)
     form.addRow("默认截图归档", owner.setting_screenshot_mode)
     form.addRow("默认索引刷新", owner.setting_index_mode)
     form.addRow("默认清理复查", owner.setting_cleanup)
@@ -522,7 +586,10 @@ def build_settings_page(owner, *, rollback_table_factory) -> QWidget:
 
     update_box = QGroupBox("下载引擎安全更新（永久保留唯一正式 Volume）")
     update_grid = QGridLayout(update_box)
+    owner.engine_version_card = EngineVersionCard(owner)
+    update_box.version_card = owner.engine_version_card
     owner.engine_update_zip = QLineEdit()
+    owner.engine_update_zip.textChanged.connect(owner.engine_version_card.candidate.hide)
     owner.engine_update_zip.setPlaceholderText("选择 GitHub Actions 生成的 Windows X64 ZIP")
     update_grid.addWidget(QLabel("新下载引擎 ZIP"), 0, 0)
     update_grid.addWidget(owner.engine_update_zip, 0, 1)
@@ -541,6 +608,7 @@ def build_settings_page(owner, *, rollback_table_factory) -> QWidget:
 
     rollback_box = QGroupBox("回退到历史引擎")
     rollback_layout = QVBoxLayout(rollback_box)
+    rollback_box.version_card = owner.engine_version_card
     rollback_controls = QHBoxLayout()
     owner.engine_rollback_refresh_button = declare_button_role(QPushButton("刷新列表"), 'secondary')
     owner.engine_rollback_refresh_button.clicked.connect(owner._refresh_engine_rollbacks)
@@ -567,8 +635,8 @@ def build_settings_page(owner, *, rollback_table_factory) -> QWidget:
     owner.engine_rollback_table.setHorizontalHeaderLabels(
         (
             "换下时间",
-            "来源",
-            "来源包名",
+            "操作结果",
+            "回退目标",
             "主程序大小",
             "主程序 SHA-256",
             "备注",
@@ -588,15 +656,22 @@ def build_settings_page(owner, *, rollback_table_factory) -> QWidget:
     rollback_header = owner.engine_rollback_table.horizontalHeader()
     rollback_header.setStretchLastSection(False)
     rollback_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+    rollback_header.setMinimumSectionSize(84)
     rollback_header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
     rollback_header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
-    owner.engine_rollback_table.setColumnWidth(0, 190)
-    owner.engine_rollback_table.setColumnWidth(1, 90)
-    owner.engine_rollback_table.setColumnWidth(3, 120)
-    owner.engine_rollback_table.setColumnWidth(4, 220)
+    owner.engine_rollback_table.setColumnWidth(0, 124)
+    owner.engine_rollback_table.setColumnWidth(1, 86)
+    owner.engine_rollback_table.setColumnWidth(2, 120)
+    owner.engine_rollback_table.setColumnWidth(3, 108)
+    owner.engine_rollback_table.setColumnWidth(4, 124)
     owner.engine_rollback_table.setColumnWidth(6, 180)
     owner.engine_rollback_table.itemSelectionChanged.connect(
         owner._update_engine_rollback_buttons
+    )
+    owner.engine_rollback_table.currentCellChanged.connect(
+        lambda row, *_: owner.engine_version_card.show_point(
+            owner._engine_rollback_points[row] if 0 <= row < len(owner._engine_rollback_points) else None
+        )
     )
     owner.engine_rollback_table.itemChanged.connect(
         owner._save_engine_rollback_note

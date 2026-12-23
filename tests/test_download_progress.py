@@ -183,5 +183,7 @@ class ProgressCursorTests(unittest.TestCase):
             root=Path(directory); path=root/"new.log"; sampler=self.fixture(root)
             path.write_text("共有 10 个账号的作品等待下载\n"+"x"*140000, encoding="utf-8")
             result=sampler.sample(drain=True)
-            self.assertTrue(result.mismatch)
+            self.assertFalse(result.mismatch)
+            self.assertTrue(result.limited)
+            self.assertEqual((result.completed, result.skipped_lines), (0, 1))
             self.assertLessEqual(len(next(iter(sampler.cursors.values())).pending),65536)

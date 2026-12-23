@@ -1,5 +1,6 @@
 import os
 import tempfile
+from threading import Event
 import time
 import unittest
 from datetime import datetime
@@ -24,7 +25,10 @@ class CompletedOverviewGuiTests(unittest.TestCase):
         for i in range(500):
             self.app.processEvents()
             time.sleep(.005)
-            if i > 5 and not window._background_bindings:
+            # A zero-delay refresh is scheduled after the last reader is removed.
+            page = window.modern_overview
+            if (i > 5 and not window._background_bindings
+                    and not page._refresh_pending and not page._refresh_scheduled):
                 return
         self.fail("background did not settle")
 
@@ -127,6 +131,10 @@ class CompletedOverviewGuiTests(unittest.TestCase):
                         lambda _token: str(write_task(logs, "one", end, count=600)))
                     self.settle(window)
                     self.assertEqual(page.throughput_value.text(), "4.0 账号/分钟")
+                    self.check_shared_log_refresh(window, logs, end)
+                    write_task(logs, "one", end, count=600)
+                    page.refresh_button.click()
+                    self.settle(window)
                     with patch.object(window.controller.result_dashboard, "task_index", side_effect=OSError("fixture")):
                         page.refresh_button.click()
                         self.settle(window)
@@ -164,3 +172,45 @@ class CompletedOverviewGuiTests(unittest.TestCase):
                     window.deleteLater()
                     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
                     self.app.processEvents()
+
+    def check_shared_log_refresh(self, window, logs, end):
+        page = window.modern_overview
+        old_generation = window._background_generations["completed_overview"]
+        release, entered = Event(), Event()
+        original = window.controller.result_snapshot
+
+        def hold(*args, **kwargs):
+            entered.set()
+            if not release.wait(15):
+                raise TimeoutError("synthetic result reader")
+            return original(*args, **kwargs)
+
+        def after_summary():
+            window._refresh_background_targets(("download_results",))
+            window._defer_dashboard_refresh_until_results_idle()
+
+        with patch.object(window.controller, "result_snapshot", side_effect=hold):
+            try:
+                window._submit_background(
+                    TaskSpec(task_type="download_summary", display_name="synthetic",
+                             resource_keys=frozenset({"task_logs", "result_logs"})),
+                    lambda _: str(write_task(logs, "one", end, count=500)), on_removed=after_summary)
+                for _ in range(500):
+                    self.app.processEvents()
+                    if entered.is_set() and "等待刷新" in page.subtitle.text():
+                        break
+                    time.sleep(.005)
+                self.assertTrue(entered.is_set())
+                self.assertIn("等待刷新", page.subtitle.text())
+                self.assertEqual(page._completed.started_count, 600)
+                window.statusBar().showMessage("保留其他操作的提示")
+                for _ in range(3):
+                    page.refresh_button.click()
+                self.assertEqual(window._background_generations["completed_overview"], old_generation)
+            finally:
+                release.set()
+                self.settle(window)
+        self.assertEqual(window._background_generations["completed_overview"], old_generation+1)
+        self.assertEqual(page._completed.started_count, 500)
+        self.assertNotIn("等待刷新", page.subtitle.text())
+        self.assertEqual(window.statusBar().currentMessage(), "保留其他操作的提示")

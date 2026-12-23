@@ -13,6 +13,7 @@ from ..pages.interrupted_queue_presentation import (SnapshotSelection, REASONS, 
     resume_date_rows, resume_date_text, date_input_error, DATE_SOURCES, DATE_ERRORS, resume_result_treatments)
 from ...core.interrupted_queue import InterruptedQueueError, identifier
 from ...core.resume_dates import normalize_date_rules, date_value_text, explicit_date
+from ...core.task_dates import TaskDateError, date_groups
 from ..theme.tokens import LIGHT_THEME, PageColors
 from ..icons import vector_icon
 from ..widgets.buttons import declare_button_role
@@ -688,6 +689,17 @@ class InterruptedQueueResumeDialog(QDialog):
         self.date_summary.setText("等待本次核对")
         self.date_section.hide()
 
+    @staticmethod
+    def _date_impact(template, entries):
+        changed = sum(bool(row["changed"]) for row in entries)
+        header = f"适用 {len(entries)} 个账号 · 日期筛选拟变更 {changed} 个"
+        try:
+            groups = date_groups(template.configuration()["accounts_urls"], template.numbers,
+                                 source=f"续跑模板 {template.ordinal}")
+        except TaskDateError as exc:
+            groups = (str(exc),)
+        return "\n".join((header, *groups))
+
     def _populate_dates(self, view, *, retain_editor=False):
         if retain_editor and list(self.date_cards) == [t.template_id for t in view.plan.templates]:
             self._refresh_date_cards(view)
@@ -714,8 +726,7 @@ class InterruptedQueueResumeDialog(QDialog):
             source.setCurrentIndex(max(0, source.findData(rule["source"])))
             source.setAccessibleName(f"模板{template.ordinal}日期来源，按模板批量")
             title.addWidget(source); column.addLayout(title)
-            changed = sum(bool(row["changed"]) for row in entries)
-            impact = _label(f"适用 {len(entries)} 个账号 · 日期筛选拟变更 {changed} 个", "resumeDateImpact", widget)
+            impact = _label(self._date_impact(template, entries), "resumeDateImpact", widget)
             column.addWidget(impact)
             scope_label = _label(f"A{template.numbers[0]}…A{template.numbers[-1]}，仅本模板确认范围；其他模板独立设置。", "resumeHint", widget)
             column.addWidget(scope_label)
@@ -770,7 +781,7 @@ class InterruptedQueueResumeDialog(QDialog):
             tid = template.template_id
             card, rule = self.date_cards[tid], self._date_draft.get(tid, dict(source="original"))
             entries = [entry for entry in self._date_rows if entry["template_id"] == tid]
-            card["impact"].setText(f"适用 {len(entries)} 个账号 · 日期筛选拟变更 {sum(bool(e['changed']) for e in entries)} 个")
+            card["impact"].setText(self._date_impact(template, entries))
             card["impact"].setProperty("datePending", False)
             card["impact"].style().unpolish(card["impact"]); card["impact"].style().polish(card["impact"])
             card["scope"].setText(f"A{template.numbers[0]}…A{template.numbers[-1]}，仅本模板确认范围；其他模板独立设置。")

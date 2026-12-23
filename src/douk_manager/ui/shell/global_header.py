@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ... import __version__
 from ..icons import vector_icon
 from ..theme.tokens import UiMetrics
 from ..widgets.centered_action import CenteredIconToolButton
@@ -247,7 +248,7 @@ class GlobalHeader(QWidget):
         self,
         *,
         product_name: str = "DouK Manager",
-        workspace_label: str = "全流程工作区 · V0.1.7",
+        workspace_label: str = f"全流程工作区 · V{__version__}",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)

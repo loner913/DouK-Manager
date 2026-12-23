@@ -71,7 +71,7 @@ class AccountProgressWidgetTests(unittest.TestCase):
                    ("warning",DownloadProgressSnapshot(200,completed=49,logged_total=200,current=50,last_activity=35)),
                    ("danger",replace(normal,completed=4,current=5,interrupted=True)),
                    ("warning",replace(normal,logged_total=20))]
-        titles=("累计文件数","当前作品","最近日志活动","总数核对")
+        titles=("累计文件数","当前作品","下载引擎日志","总数核对")
         try:
             owner.resize(980,1000);owner.show();self.app.processEvents()
             for mode in (ThemeMode.LIGHT,ThemeMode.DARK):

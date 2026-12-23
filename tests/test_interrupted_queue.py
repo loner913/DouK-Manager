@@ -20,7 +20,7 @@ def make_snapshot(count=180, groups=3, effective=None, sid=2, parent=None):
     for ordinal in range(1, groups + 1):
         document = dict(cookie="SYNTHETIC_COOKIE_OLD", quality="original", run_command="5 1 1 Q",
                         accounts_urls=[dict(mark=f"合成A{n}", url=f"synthetic-profile-{n}",
-                                            enable=n in numbers, earliest="2020-01-01") for n in range(1, count + 1)])
+                                            enable=n in numbers, earliest="2020/01/01") for n in range(1, count + 1)])
         templates.append(QueueTemplate.capture(uid(100 + ordinal), ordinal, "同名合成模板.json", document, numbers,
                          dict(batch_accounts=10 + ordinal, rest_seconds=30 * ordinal, shutdown_after=True)))
     return QueueSnapshot(uid(sid), uid(1), uid(3), "2026-11-19T00:00:00+00:00", tuple(templates),
