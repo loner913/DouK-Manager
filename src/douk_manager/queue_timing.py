@@ -5,13 +5,46 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .core.download_progress import DownloadProgressSnapshot
-from .core.download_summary import DownloadSummary
+from .core.download_summary import DownloadSummary, _has_traceable_partial_details
 
 
 def clock_text(seconds: float) -> str:
     minutes, seconds = divmod(max(0, int(seconds)), 60)
     hours, minutes = divmod(minutes, 60)
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+@dataclass(frozen=True)
+class QueueMetric:
+    value: int | None = None
+    complete: bool = False
+
+
+_UNKNOWN_METRICS = (QueueMetric(),) * 4
+
+
+def template_metrics(summary: DownloadSummary | None, progress: DownloadProgressSnapshot | None):
+    works = _UNKNOWN_METRICS[:3]
+    if summary is not None and summary.located.reliable and (
+        (summary.complete and summary.reliable) or _has_traceable_partial_details(summary)
+    ):
+        complete = (summary.complete and summary.reliable and not summary.lower_bound
+                    and not summary.unidentified and not summary.unclassified)
+        columns = []
+        for field_name in ("filtered", "downloaded", "skipped"):
+            values = [getattr(row.works, field_name) for row in summary.started_outcomes
+                      if row.works is not None and getattr(row.works, field_name) is not None]
+            columns.append(QueueMetric(sum(values), complete and len(values) == summary.started_count)
+                           if values else QueueMetric())
+        works = tuple(columns)
+    files = QueueMetric()
+    if (progress is not None and progress.logged_total == progress.planned and not progress.mismatch
+            and (summary is None or (summary.located.reliable and summary.planned_count == progress.planned))):
+        complete = (progress.files_complete and summary is not None
+                    and summary.exit_code == 0)
+        if progress.files or complete:
+            files = QueueMetric(progress.files, complete)
+    return (*works, files)
 
 
 @dataclass
@@ -28,6 +61,7 @@ class TemplateTiming:
     outcome: str = ""
     processed: int | None = None
     lower_bound: bool = False
+    metrics: tuple[QueueMetric, ...] = _UNKNOWN_METRICS
 
     def download(self, now):
         if self.engine_seconds is not None:
@@ -121,14 +155,29 @@ class QueueTiming:
         if self.owns(run) and self.current.review_start is not None and self.current.review_end is None:
             self.current.review_end = now
 
+    def record_summary(self, run, summary: DownloadSummary) -> None:
+        if self.owns(run) and self.summary is None:
+            self.summary = summary
+            self.current.metrics = template_metrics(summary, getattr(run, "_progress_snapshot", None))
+
     def finish(self, run, now, reason):
         if not self.owns(run):
             return False
         if self.current.stopped is None:
             self.observe_exit(run, now, marked=False)
         self.close_review(run, now)
+        if self.summary is None:
+            self.current.metrics = template_metrics(self.summary, getattr(run, "_progress_snapshot", None))
         self.current.outcome = reason
         return True
+
+    def metric_totals(self):
+        totals = []
+        for column in zip(*(row.metrics for row in self.rows)):
+            values = [metric.value for metric in column if metric.value is not None]
+            unconfirmed = sum(not metric.complete for metric in column)
+            totals.append((sum(values) if values else None, unconfirmed))
+        return totals
 
     def totals(self, now):
         def total(readings, review=False):

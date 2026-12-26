@@ -68,10 +68,12 @@ from PySide6.QtWidgets import (
 from douk_manager.ui.dialogs import standard_message
 from douk_manager.queue_monitor import PostScope, QueueMonitorState
 from douk_manager.queue_timing import QueueTiming, clock_text
-from douk_manager.controller import ControllerError, ManagerController
+from douk_manager.controller import ControllerError, ManagerController, ScreenshotArchiveNeedsReview
 from douk_manager.activity_reasons import (
-    Conflict, GateReason, RejectedAction, rejection_conflict, startup_reason,
+    Conflict, GateReason, RejectedAction, rejection_conflict, resource_blockers, resource_use_text,
+    startup_reason,
 )
+from douk_manager.activity_state import TaskEntry
 from douk_manager.background import (
     BackgroundTaskCoordinator,
     ClosePolicy,
@@ -227,6 +229,7 @@ class ResumeExitRestore:
     finish_reason: str | None
     pending: bool = True
     restored: bool = False
+    close_after_restore: bool = False
 
 
 @dataclass
@@ -240,6 +243,16 @@ class DownloadPostActionTaskBinding:
     terminal_consumed: bool = False
     removed_consumed: bool = False
     queue_decision_consumed: bool = False
+    stop_reason: str | None = None
+    close_after_stop: bool = False
+
+
+@dataclass(frozen=True)
+class WaitingDownloadPostAction:
+    lifecycle: str
+    binding: DownloadPostActionTaskBinding
+    spec: TaskSpec
+    blockers: tuple[TaskEntry, ...]
 
 
 def _status_label(status: AccountStatus | str) -> str:
@@ -1406,6 +1419,7 @@ class MainWindow(QMainWindow):
         self._background_bindings: dict[str, BackgroundTaskBinding] = {}
         self._background_generations: dict[str, int] = {}
         self._background_pending: dict[str, PendingBackgroundRequest] = {}
+        self._background_refusal_notice: tuple[str, str] | None = None
         self._result_snapshot: ResultPageSnapshot | None = None
         self._dashboard_index: DashboardTaskIndex | None = None
         self._dashboard_snapshot: ResultDashboardSnapshot | None = None
@@ -1472,6 +1486,7 @@ class MainWindow(QMainWindow):
         self._download_lifecycle_identity: str | None = None
         self._download_post_bindings: dict[str, DownloadPostActionTaskBinding] = {}
         self._download_post_completed_keys: set[str] = set()
+        self._waiting_download_post_action: WaitingDownloadPostAction | None = None
         self.queue_run_source = ""
         self.queue_started_at: datetime | None = None
         self._queue_timing: QueueTiming | None = None
@@ -3043,7 +3058,7 @@ class MainWindow(QMainWindow):
             lambda context: self.controller.result_dashboard_index(
                 force_refresh=force_refresh, context=context
             ),
-            buttons=(self.dashboard_refresh_button, self.dashboard_task_selector),
+            buttons=(self.dashboard_refresh_button,),
             on_success=lambda index: self._apply_dashboard_index(
                 index,
                 force_refresh=force_refresh,
@@ -3055,6 +3070,18 @@ class MainWindow(QMainWindow):
             on_removed=self._dashboard_index_removed,
             generation_key="result_dashboard_index",
         )
+
+    def _publish_completed_dashboard_task(self, run, ended_at: datetime) -> None:
+        task = self.controller.result_dashboard.completed_task_entry(
+            run.task_log, run.task_template, ended_at
+        )
+        if task is None:
+            return
+        previous = self._dashboard_index.entries if self._dashboard_index else ()
+        entries = (task, *(entry for entry in previous if entry.task_log != task.task_log))
+        index = DashboardTaskIndex(entries, task.task_log, sum(entry.state == "pending" for entry in entries))
+        self._apply_dashboard_index(index, force_refresh=False, auto_refresh=True)
+        self._dashboard_index_removed()
 
     def _apply_dashboard_index(
         self,
@@ -3185,11 +3212,17 @@ class MainWindow(QMainWindow):
 
         requested_path = entry.task_log
         expected_fingerprint = entry.fingerprint
+        diagnostics = getattr(self, "diagnostics", None)
+        # A completed task's fingerprinted, read-only log is independent of
+        # the result-log resources used to write the next template's summary.
+        is_current_queue_result = (
+            diagnostics is not None and self._dashboard_key(requested_path) in diagnostics.entries
+        )
         self.dashboard_message.setText(f"正在加载 {requested_path.name}…")
         spec = TaskSpec(
             task_type="result_dashboard_task",
             display_name="读取结果看板任务",
-            resource_keys=frozenset({"result_logs"}),
+            resource_keys=frozenset() if is_current_queue_result else frozenset({"result_logs"}),
             deduplicate_key="result_dashboard_task",
             cancellable=True,
             close_policy=ClosePolicy.CANCEL,
@@ -3789,6 +3822,7 @@ class MainWindow(QMainWindow):
         on_cancelled: Callable[[object], None] | None = None,
         on_progress: Callable[[object], None] | None = None,
         on_removed: Callable[[], None] | None = None,
+        on_resource_conflict: Callable[[tuple[TaskEntry, ...]], None] | None = None,
         generation_key: str | None = None,
         generation: int | None = None,
         allow_during_closing: bool = False,
@@ -3802,20 +3836,31 @@ class MainWindow(QMainWindow):
             task_id = self.coordinator.start(spec, generation, action)
         except TaskRejectedError as exc:
             technical_message = str(exc)
+            blockers: tuple[TaskEntry, ...] = ()
             if technical_message.startswith("background task resource conflict:"):
+                refusal_kind = "resource"
+                snapshot = getattr(self.coordinator, "activity_snapshot", None)
+                if snapshot is not None:
+                    blockers = resource_blockers(spec.resource_keys, snapshot())
+                if blockers and on_resource_conflict is not None:
+                    on_resource_conflict(blockers)
+                    return None
                 message = f"{spec.display_name}暂未启动：相关数据正在由其他后台任务使用，请稍后重试。"
+                if blockers:
+                    detail = resource_use_text(blockers, spec.resource_keys)
+                    message = f"{spec.display_name}未启动：{detail}，请稍后重试。"
+                    technical_message += f"；占用者={detail}"
             elif technical_message.startswith("duplicate background task:"):
+                refusal_kind = "duplicate"
                 message = f"{spec.display_name}正在进行，无需重复启动。"
             elif technical_message == "background task coordinator is closing":
+                refusal_kind = "closing"
                 message = f"{spec.display_name}未启动：程序正在关闭。"
             else:
+                refusal_kind = "other"
                 message = f"{spec.display_name}暂未启动，请稍后重试。"
             if not hasattr(self, "_activity_rejections"):
                 self._activity_rejections = {}
-            refusal_kind = ("resource" if technical_message.startswith("background task resource conflict:")
-                            else "duplicate" if technical_message.startswith("duplicate background task:")
-                            else "closing" if technical_message == "background task coordinator is closing"
-                            else "other")
             self._activity_rejections[key] = RejectedAction(
                 key, spec.display_name, tuple(sorted(spec.resource_keys)), spec.deduplicate_key, refusal_kind)
             target = next((button for button in buttons if isinstance(button, QPushButton)), None)
@@ -3831,6 +3876,8 @@ class MainWindow(QMainWindow):
             if output is not None:
                 self._append_info(output, f"【未启动】{message}")
             self.statusBar().showMessage(message)
+            if spec.task_type in ("runtime_status_snapshot", "download_post_actions"):
+                self._background_refusal_notice = (spec.task_type, message)
             return None
         getattr(self, "_activity_rejections", {}).pop(key, None)
         self._background_generations[key] = generation
@@ -3854,6 +3901,15 @@ class MainWindow(QMainWindow):
             else:
                 button.setEnabled(False)
         return task_id
+
+    def _clear_background_refusal_notice(self, task_type: str) -> None:
+        notice = getattr(self, "_background_refusal_notice", None)
+        if notice is None or notice[0] != task_type:
+            return
+        self._background_refusal_notice = None
+        bar = self.statusBar()
+        if bar.currentMessage() == notice[1]:
+            bar.clearMessage()
 
     def _submit_coalesced_background(
         self,
@@ -3987,6 +4043,7 @@ class MainWindow(QMainWindow):
     def _on_background_task_removed(self, task_id: str) -> None:
         binding = self._background_bindings.pop(task_id, None)
         if binding is None:
+            MainWindow._resume_waiting_download_post_action(self, task_id)
             return
         pending = getattr(self, "_background_pending", {}).pop(
             binding.generation_key, None
@@ -4018,6 +4075,7 @@ class MainWindow(QMainWindow):
                 button.setEnabled(True)
         if binding.on_removed is not None:
             binding.on_removed()
+        MainWindow._resume_waiting_download_post_action(self, task_id)
         self._apply_action_gate()
 
     def _cancel_background(self, task_id: str) -> bool:
@@ -4417,8 +4475,6 @@ class MainWindow(QMainWindow):
                     "engine_files",
                     "volume",
                     "settings",
-                    "video_tree",
-                    "index",
                     "collector_data",
                 }
             ),
@@ -4433,9 +4489,13 @@ class MainWindow(QMainWindow):
             buttons=(getattr(self, "refresh_status_button", None),)
             if getattr(self, "refresh_status_button", None) is not None
             else (),
-            on_success=self._render_health_snapshot,
+            on_success=lambda health: MainWindow._apply_runtime_status_refresh(self, health),
             generation_key="runtime_status_snapshot",
         )
+
+    def _apply_runtime_status_refresh(self, health: dict[str, object]) -> None:
+        self._render_health_snapshot(health)
+        MainWindow._clear_background_refusal_notice(self, "runtime_status_snapshot")
 
     def refresh_all(self, *, check_processes: bool = False) -> None:
         health = self.controller.health(check_processes=check_processes)
@@ -5104,6 +5164,7 @@ class MainWindow(QMainWindow):
                         f"{clock_text(now - timing.start)}（{timing.reason or '运行中'}）")
 
     def _mark_download_started(self, run) -> None:
+        self._interruption_notice_result = ""
         now = datetime.now()
         tick = run.started_tick if isinstance(run, EngineRun) else None
         if tick is None:
@@ -5120,6 +5181,14 @@ class MainWindow(QMainWindow):
             )
             getattr(self, "_download_post_bindings", {}).clear()
             getattr(self, "_download_post_completed_keys", set()).clear()
+            self._waiting_download_post_action = None
+            MainWindow._clear_background_refusal_notice(self, "download_post_actions")
+            rejections = getattr(self, "_activity_rejections", {})
+            targets = getattr(self, "_activity_rejection_targets", {})
+            for key in tuple(rejections):
+                if key.startswith("download_post_actions:"):
+                    rejections.pop(key)
+                    targets.pop(key, None)
         run._download_lifecycle_identity = self._download_lifecycle_identity
         bind = getattr(self.controller, "bind_started_run", None)
         if bind is not None:
@@ -5227,7 +5296,7 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _queue_monitor_scope(self, binding) -> PostScope:
         return PostScope(str(getattr(self, "_download_lifecycle_identity", "")), binding.timing,
-                         str(binding.deduplicate_key), str(binding.task_id), binding.generation)
+                         binding.deduplicate_key, binding.task_id, binding.generation)
 
     def _queue_post_begin(self, binding) -> None:
         state = getattr(self, "_queue_monitor_state", None)
@@ -5247,11 +5316,12 @@ class MainWindow(QMainWindow):
         if state.progress(MainWindow._queue_monitor_scope(self, binding), getattr(progress, "phase", "")):
             MainWindow._queue_monitor_refresh(self)
 
-    def _queue_post_settled(self, binding, outcome) -> None:
+    def _queue_post_settled(self, binding, outcome, *, needs_review: bool = False) -> None:
         state = getattr(self, "_queue_monitor_state", None)
         if state is None:
             return
-        if state.settle(MainWindow._queue_monitor_scope(self, binding), outcome.name):
+        result = "NEEDS_REVIEW" if needs_review else outcome.name
+        if state.settle(MainWindow._queue_monitor_scope(self, binding), result):
             MainWindow._queue_monitor_refresh(self)
 
     def _queue_monitor_finished(self, reason: str) -> None:
@@ -5294,6 +5364,21 @@ class MainWindow(QMainWindow):
             if run is not None and getattr(run, "result_review_waiting", False):
                 phase, status = 2, "等待查看结果"
                 description = "在下载器黑框按键后继续。"
+            elif state.scope is not None and (
+                not state.terminal or getattr(self, "queue_cancel_requested", False)
+            ):
+                phase = 3
+                current = "本批后续处理" if state.scope.timing == "batch" else "整队后续处理"
+                if state.terminal:
+                    status, description = "正在结束队列", "等待停止前的收尾完成。"
+                elif state.resource_wait:
+                    status = "等待资源"
+                    description = f"{state.resource_wait}。资源释放后自动继续。"
+                elif "running" in state.states.values():
+                    status, description = "后续处理中", "各步骤结果见下方。"
+                else:
+                    status = "后续处理待执行"
+                    description = "未启用，已跳过" if state.disabled else "各步骤结果见下方。"
             elif run is not None and getattr(self, "_queue_timing", None) and self._queue_timing.owns(run):
                 timing = self._queue_timing
                 if timing.summary_state:
@@ -5308,10 +5393,6 @@ class MainWindow(QMainWindow):
                     phase, status, description = 1, "等待汇总", "账号处理已结束，等待汇总。"
             elif MainWindow._download_summary_is_active(self):
                 phase, status, description = 1, "结果汇总中", "正在汇总当前任务的实际结果。"
-            elif state.scope is not None and not state.terminal:
-                phase, status = 3, "后续处理中"
-                current = "本批后续处理" if state.scope.timing == "batch" else "整队后续处理"
-                description = "未启用，已跳过" if state.disabled else "各步骤结果见下方。"
             elif run is None:
                 phase, status = -1, "等待下一模板"
                 description = "等待启动下一个模板。"
@@ -5957,6 +6038,7 @@ class MainWindow(QMainWindow):
         *,
         cancelled: bool = False,
         closing: bool = False,
+        needs_review: bool = False,
     ) -> None:
         if binding.queue_decision_consumed:
             return
@@ -5965,24 +6047,18 @@ class MainWindow(QMainWindow):
             binding.deduplicate_key
         )
         if not closing:
-            self._record_queue_elapsed(
-                "后续动作已取消" if cancelled else "后续动作失败"
-            )
-            self._append_info(
-                self.queue_output,
-                (
-                    "后续动作已取消；队列已停止，剩余任务不会启动。"
-                    if cancelled
-                    else (
-                        "【失败】队列后续动作失败；队列已停止，请检查上方错误。"
-                        if binding.timing == "queue"
-                        else "【失败】后续动作失败；队列已停止，剩余任务不会启动。"
-                    )
-                ),
-            )
+            if cancelled:
+                reason, message = "后续动作已取消", "后续动作已取消；队列已停止，剩余任务不会启动。"
+            elif needs_review:
+                reason, message = "后续动作待核对", "截图归档结果待核对。队列已停止，未启动关机倒计时。"
+            else:
+                reason, message = "后续动作失败", "【失败】后续动作失败；队列已停止，请检查上方错误。"
+            self._record_queue_elapsed(reason)
+            self._append_info(self.queue_output, message)
         self.queue_pending.clear()
         self.queue_current = None
         self.queue_active = False
+        self.queue_cancel_requested = False
         self._release_download_lifecycle()
 
     def _settle_download_post_action(
@@ -6004,12 +6080,28 @@ class MainWindow(QMainWindow):
                 self, binding, cancelled=outcome is TaskState.CANCELLED, closing=True
             )
             return
-        MainWindow._queue_post_settled(self, binding, outcome)
+        needs_review = (isinstance(payload, TaskFailure)
+                        and payload.error_type == ScreenshotArchiveNeedsReview.__name__)
+        MainWindow._queue_post_settled(self, binding, outcome, needs_review=needs_review)
+        if isinstance(payload, TaskFailure):
+            self._append_info(self.queue_output, payload.message)
+            self.controller.logger.warning("下载后续动作未完成：%s", payload.message)
+        if getattr(self, "queue_cancel_requested", False):
+            if outcome is TaskState.SUCCEEDED and payload:
+                self._append_info(self.queue_output, *payload)
+            binding.stop_reason = (
+                "后续动作待核对" if needs_review else
+                "后续动作失败" if outcome is TaskState.FAILED else "已取消"
+            )
+            return
         if outcome is TaskState.CANCELLED:
-            MainWindow._stop_download_post_queue(self, binding, cancelled=True)
+            if getattr(binding.run, "resume_run_id", None):
+                binding.stop_reason = "已取消"
+            else:
+                MainWindow._stop_download_post_queue(self, binding, cancelled=True)
             return
         if outcome is not TaskState.SUCCEEDED:
-            MainWindow._stop_download_post_queue(self, binding)
+            MainWindow._stop_download_post_queue(self, binding, needs_review=needs_review)
             return
         if binding.queue_decision_consumed:
             return
@@ -6061,12 +6153,22 @@ class MainWindow(QMainWindow):
         binding.removed_consumed = True
         if getattr(self.controller, "startup_state", None) is StartupState.CLOSING:
             MainWindow._stop_download_post_queue(self, binding, closing=True)
+        elif binding.stop_reason is not None:
+            MainWindow._finish_stopped_queue(
+                self, binding.run, binding.stop_reason, close_after_restore=binding.close_after_stop
+            )
         elif not binding.terminal_consumed:
             self.controller.logger.error(
                 "下载后续动作在 Coordinator 终态前被移除：%s",
                 binding.deduplicate_key,
             )
-            MainWindow._stop_download_post_queue(self, binding)
+            MainWindow._queue_post_settled(self, binding, TaskState.FAILED)
+            if getattr(self, "queue_cancel_requested", False):
+                MainWindow._finish_stopped_queue(
+                    self, binding.run, "后续动作失败", close_after_restore=binding.close_after_stop
+                )
+            else:
+                MainWindow._stop_download_post_queue(self, binding)
         bindings = getattr(self, "_download_post_bindings", {})
         if bindings.get(binding.deduplicate_key) is binding:
             bindings.pop(binding.deduplicate_key, None)
@@ -6076,7 +6178,8 @@ class MainWindow(QMainWindow):
 
     def _run_post_actions_background(self, timing: str, run) -> None:
         service = getattr(self.controller, "interrupted_queue", None)
-        if service is not None and service.blocking:
+        if (getattr(self, "queue_cancel_requested", False)
+                or (service is not None and service.blocking)):
             return
         if (
             getattr(self.controller, "startup_state", StartupState.READY)
@@ -6175,10 +6278,69 @@ class MainWindow(QMainWindow):
             refresh_targets=("runtime_status", "download_results"),
             dynamic_cancellation=True,
         )
+        MainWindow._submit_download_post_action(
+            self, binding, spec, wait_for_resources=config.screenshot_post_mode == timing
+        )
+
+    def _wait_for_download_post_resources(
+        self, binding: DownloadPostActionTaskBinding, spec: TaskSpec, blockers: tuple[TaskEntry, ...],
+    ) -> None:
+        self._waiting_download_post_action = WaitingDownloadPostAction(
+            self._download_lifecycle_identity, binding, spec, blockers
+        )
+        detail = resource_use_text(blockers, spec.resource_keys)
+        message = f"后续动作等待资源：{detail}。"
+        owners = tuple(
+            (task.kind, task.task_id, tuple(key for key in task.resource_keys if key in spec.resource_keys))
+            for task in blockers
+        )
+        self.controller.logger.info("%s 阶段=%s；占用任务=%s", message, binding.timing, owners)
+        self._append_info(self.queue_output, message)
+        state = getattr(self, "_queue_monitor_state", None)
+        if state is not None and state.wait_for_resources(MainWindow._queue_monitor_scope(self, binding), detail):
+            MainWindow._queue_monitor_refresh(self)
+
+    def _resume_waiting_download_post_action(self, task_id: str) -> None:
+        waiting = getattr(self, "_waiting_download_post_action", None)
+        if waiting is None or all(task.task_id != task_id for task in waiting.blockers):
+            return
+        binding = waiting.binding
+        if (waiting.lifecycle != self._download_lifecycle_identity
+                or self._download_post_bindings.get(binding.deduplicate_key) is not binding
+                or (binding.timing == "batch" and self.queue_current is not binding.run)
+                or self.controller.startup_state is not StartupState.READY
+                or not self.queue_active or self.queue_cancel_requested):
+            return
+        remaining = tuple(task for task in waiting.blockers if task.task_id != task_id)
+        if remaining:
+            MainWindow._wait_for_download_post_resources(self, binding, waiting.spec, remaining)
+            return
+        self._waiting_download_post_action = None
+        MainWindow._submit_download_post_action(self, binding, waiting.spec, wait_for_resources=True, resumed=True)
+
+    def _discard_waiting_download_post_action(self) -> WaitingDownloadPostAction | None:
+        waiting = getattr(self, "_waiting_download_post_action", None)
+        if waiting is None:
+            return None
+        self._waiting_download_post_action = None
+        if waiting.lifecycle != self._download_lifecycle_identity:
+            return None
+        binding = waiting.binding
+        if self._download_post_bindings.get(binding.deduplicate_key) is binding:
+            self._download_post_bindings.pop(binding.deduplicate_key)
+        MainWindow._queue_post_settled(self, binding, TaskState.CANCELLED)
+        self.controller.logger.info("已撤销等待中的截图归档：阶段=%s", binding.timing)
+        self._append_info(self.queue_output, "已撤销等待中的截图归档。")
+        return waiting
+
+    def _submit_download_post_action(
+        self, binding: DownloadPostActionTaskBinding, spec: TaskSpec, *,
+        wait_for_resources: bool, resumed: bool = False,
+    ) -> None:
         task_id = self._submit_background(
             spec,
             lambda context: self.controller.run_post_actions(
-                timing, context=context
+                binding.timing, context=context
             ),
             output=self.queue_output,
             buttons=(self.queue_pause_button, self.queue_cancel_button),
@@ -6195,13 +6357,26 @@ class MainWindow(QMainWindow):
             on_removed=lambda: MainWindow._remove_download_post_action(
                 self, binding
             ),
-            generation_key=deduplicate_key,
+            on_resource_conflict=(lambda blockers: MainWindow._wait_for_download_post_resources(
+                self, binding, spec, blockers
+            )) if wait_for_resources else None,
+            generation_key=binding.deduplicate_key,
         )
         if task_id is None:
-            bindings.pop(deduplicate_key, None)
+            waiting = getattr(self, "_waiting_download_post_action", None)
+            if waiting is not None and waiting.binding is binding:
+                return
+            self._download_post_bindings.pop(binding.deduplicate_key, None)
             self.controller.logger.error(
-                "下载后续动作未获 Coordinator admission：%s", deduplicate_key
+                "下载后续动作未获 Coordinator admission：%s", binding.deduplicate_key
             )
+            state = getattr(self, "_queue_monitor_state", None)
+            if state is not None:
+                scope = MainWindow._queue_monitor_scope(self, binding)
+                state.begin(scope)
+                state.settle(scope, "REJECTED")
+            if MainWindow._submit_resume_exit_restore(self, binding.run, reason="后续动作未启动"):
+                return
             self._record_queue_elapsed("后续动作未启动")
             self.queue_pending.clear()
             self.queue_current = None
@@ -6214,9 +6389,12 @@ class MainWindow(QMainWindow):
             binding.generation = live_binding.generation
         else:
             getattr(self, "_background_generations", {}).setdefault(
-                deduplicate_key, binding.generation
+                binding.deduplicate_key, binding.generation
             )
         MainWindow._queue_post_begin(self, binding)
+        if resumed:
+            self.controller.logger.info("等待资源后已提交下载后续动作：阶段=%s；任务=%s", binding.timing, task_id)
+            self._append_info(self.queue_output, "资源已可用，已提交后续动作。")
 
     def _shutdown_option_changed(self, state: int) -> None:
         checked = bool(state)
@@ -6344,6 +6522,13 @@ class MainWindow(QMainWindow):
             for binding in getattr(self, "_download_post_bindings", {}).values()
         )
 
+    def _active_download_post_action(self, run) -> DownloadPostActionTaskBinding | None:
+        return next((
+            binding for binding in getattr(self, "_download_post_bindings", {}).values()
+            if binding.run is run and binding.task_id is not None and not binding.removed_consumed
+            and MainWindow._download_post_binding_is_current(self, binding)
+        ), None)
+
     def _download_run_blocks_close(self) -> bool:
         service = getattr(self.controller, "interrupted_queue", None)
         if service is not None and service.blocking:
@@ -6453,7 +6638,7 @@ class MainWindow(QMainWindow):
             ),
             output=self.queue_output,
             on_success=lambda payload: MainWindow._settle_download_summary(
-                self, binding, TaskState.SUCCEEDED, payload
+                self, binding, TaskState.SUCCEEDED, payload, ended_at=ended_at
             ),
             on_failure=lambda payload: MainWindow._settle_download_summary(
                 self, binding, TaskState.FAILED, payload
@@ -6494,6 +6679,8 @@ class MainWindow(QMainWindow):
         binding: DownloadSummaryTaskBinding,
         outcome: TaskState,
         payload: object,
+        *,
+        ended_at: datetime | None = None,
     ) -> None:
         if (
             not MainWindow._download_summary_binding_is_current(self, binding)
@@ -6511,7 +6698,7 @@ class MainWindow(QMainWindow):
         if timing and timing.owns(binding.run):
             if outcome is TaskState.SUCCEEDED:
                 timing.summary_state = "结果已汇总"
-                timing.summary = payload
+                timing.record_summary(binding.run, payload)
             else:
                 timing.summary_state = "汇总已取消" if self.queue_cancel_requested else "汇总失败"
         if outcome is not TaskState.SUCCEEDED:
@@ -6535,7 +6722,7 @@ class MainWindow(QMainWindow):
         run = binding.run
         run._summary_result = summary
         if hasattr(self, "diagnostics"):
-            self.diagnostics.remember(timing, run, summary)
+            self.diagnostics.remember(timing, run, summary, ended_at=ended_at)
         self._latest_log_stats_run = run
         MainWindow._update_log_stats_current_availability(self)
         if getattr(self, "log_stats_auto_checkbox", None) is not None and (
@@ -6668,11 +6855,14 @@ class MainWindow(QMainWindow):
         service = getattr(self.controller, "interrupted_queue", None)
         if (restore is not None and restore.pending) or (service is not None and service.blocking):
             return
-        self.queue_cancel_requested = True
-        self.queue_pending.clear()
-        self.queue_paused = False
-        self.queue_pause_button.setText("暂停队列")
-        self.queue_shutdown.setChecked(False)
+        MainWindow._mark_queue_cancel_requested(self)
+        if MainWindow._discard_waiting_download_post_action(self) is not None:
+            MainWindow._finish_stopped_queue(self, run, "已取消")
+            return
+        post_action = MainWindow._active_download_post_action(self, run)
+        if post_action is not None:
+            MainWindow._request_download_post_stop(self, post_action)
+            return
         if run is None:
             self._finish_cancelled_queue(None)
             return
@@ -6701,7 +6891,21 @@ class MainWindow(QMainWindow):
                 run, assess_process_exit(getattr(run, "engine_exit_code", None))
             )
 
-    def _submit_resume_exit_restore(self, run, *, reason=None, stop_first=False) -> bool:
+    def _mark_queue_cancel_requested(self) -> None:
+        self.queue_cancel_requested = True
+        self.queue_pending.clear()
+        self.queue_paused = False
+        self.queue_pause_button.setText("暂停队列")
+        self.queue_shutdown.setChecked(False)
+
+    def _request_download_post_stop(self, binding: DownloadPostActionTaskBinding) -> None:
+        if self.coordinator.request_cancel(binding.task_id):
+            message = "已请求取消后续动作，等待后台退出。"
+        else:
+            message = "等待已启动的后续动作安全收尾，随后停止队列。"
+        self._append_info(self.queue_output, message)
+
+    def _submit_resume_exit_restore(self, run, *, reason=None, stop_first=False, close_after_restore=False) -> bool:
         """Own the resume exit until its worker is removed and recovery is known."""
         if not isinstance(getattr(run, "resume_run_id", None), str) or not run.resume_run_id:
             return False
@@ -6712,10 +6916,12 @@ class MainWindow(QMainWindow):
             return True
         restore = getattr(run, "_resume_exit_restore", None)
         if restore is not None:
-            if reason is not None and restore.pending:
-                restore.finish_reason = reason
+            if restore.pending:
+                if reason is not None:
+                    restore.finish_reason = reason
+                restore.close_after_restore = restore.close_after_restore or close_after_restore
             return restore.pending or not restore.restored
-        restore = ResumeExitRestore(lifecycle, reason)
+        restore = ResumeExitRestore(lifecycle, reason, close_after_restore=close_after_restore)
         run._resume_exit_restore = restore
 
         def owns_run():
@@ -6750,7 +6956,9 @@ class MainWindow(QMainWindow):
                 self._append_info(self.queue_output, "续跑配置恢复待核对，已保留现场。")
                 return
             if restore.finish_reason is not None:
-                MainWindow._finish_stopped_queue(self, run, restore.finish_reason)
+                MainWindow._finish_stopped_queue(
+                    self, run, restore.finish_reason, close_after_restore=restore.close_after_restore
+                )
 
         action = self.controller.cancel_current_download if stop_first else self.controller.restore_resume_settings
         spec = TaskSpec(
@@ -6769,21 +6977,27 @@ class MainWindow(QMainWindow):
             removed()
         return True
 
-    def _finish_stopped_queue(self, run, reason: str) -> None:
+    def _finish_stopped_queue(self, run, reason: str, *, close_after_restore=False) -> None:
         if run is not None and MainWindow._handle_interrupted_run_exit(self, run, assess_process_exit(None)):
             return
-        if MainWindow._submit_resume_exit_restore(self, run, reason=reason):
+        if MainWindow._submit_resume_exit_restore(
+            self, run, reason=reason, close_after_restore=close_after_restore
+        ):
             return
         if reason == "已取消":
             self._finish_cancelled_queue(run)
-            return
-        self._record_task_elapsed(run, reason)
-        self._record_queue_elapsed(reason)
-        self._cleanup_completion_marker(run)
-        self.queue_pending.clear()
-        self.queue_current = None
-        self.queue_active = False
-        self._release_download_lifecycle()
+        else:
+            self._record_task_elapsed(run, reason)
+            self._record_queue_elapsed(reason)
+            if run is not None:
+                self._cleanup_completion_marker(run)
+            self.queue_pending.clear()
+            self.queue_current = None
+            self.queue_active = False
+            self.queue_cancel_requested = False
+            self._release_download_lifecycle()
+        if close_after_restore:
+            QTimer.singleShot(0, self.close)
 
     def _finish_cancelled_queue(self, run) -> None:
         self._record_task_elapsed(run, "已取消")
@@ -6922,6 +7136,7 @@ class MainWindow(QMainWindow):
         service = getattr(self.controller, "interrupted_queue", None)
         if service is not None and (service.blocking or service.activation.pending()):
             return
+        MainWindow._discard_waiting_download_post_action(self)
         progress_run = getattr(self, "_account_progress_run", None)
         if isinstance(progress_run, EngineRun):
             self.controller.engine.release_download_progress(progress_run)
@@ -6987,12 +7202,19 @@ class MainWindow(QMainWindow):
                 entry.setEnabled(readable)
         service = getattr(self.controller, "interrupted_queue", None)
         phase = service.phase if service else "IDLE"
-        messages = {"CAPTURE_BARRIER": "正在建立保存屏障，请稍候。", "SAVING_PLAN": "正在完整保存原队列；尚未请求停止。",
-            "PLAN_SAVED": "原计划已保存，正在请求停止。", "WAIT_EXIT": "正在等待确认旧下载器退出；现在还不能插队。",
-            "ARCHIVING_FINAL_EVIDENCE": "正在归档最终证据。", "REVIEW_REQUIRED": "中断状态待核对，保留原记录；不要另开下载。",
-            "READY_TO_RESUME": "原队列已保存且停止已确认，可另选任务；续跑需明确选择快照。",
-            "ORIGINAL_FINISHED": "原下载已结束，不生成空续跑任务。"}
-        self.queue_interruption_notice.setText(messages.get(phase, "请选择已保存快照核对；查看不会自动续跑。"))
+        messages = {
+            "CAPTURE_BARRIER": "正在建立保存屏障，请稍候。",
+            "SAVING_PLAN": "正在完整保存原队列；尚未请求停止。",
+            "PLAN_SAVED": "原计划已保存，正在请求停止。",
+            "WAIT_EXIT": "正在等待确认旧下载器退出；现在还不能插队。",
+            "ARCHIVING_FINAL_EVIDENCE": "正在归档最终证据。",
+            "REVIEW_REQUIRED": "中断待核对，原记录已保留；请先核对停止与配置状态。",
+            "READY_TO_RESUME": "正在完成中断收尾，请稍候。",
+            "ORIGINAL_FINISHED": "正在完成中断收尾，请稍候。",
+        }
+        message = (messages.get(phase) or getattr(self, "_interruption_notice_result", "")
+                   or "请选择已保存快照核对；查看不会自动续跑。")
+        self.queue_interruption_notice.setText(message)
         from shiboken6 import isValid
         dialog = getattr(self, "_interruption_resume_dialog", None)
         if dialog is not None and isValid(dialog):
@@ -7009,6 +7231,8 @@ class MainWindow(QMainWindow):
                     self.queue_shutdown.setChecked(False)
                     self.queue_shutdown_requested = False
                     self._cancel_shutdown()
+                    self._interruption_notice_result = "原下载已结束，已撤销关机，不生成空续跑任务。"
+                    MainWindow._update_interruption_controls(self)
                     self._append_info(self.queue_output, "原下载已结束；已撤销关机，不创建空续跑任务。")
                 else:
                     self._run(lambda: MainWindow._begin_queue_interruption(self), self.queue_output)
@@ -7214,12 +7438,15 @@ class MainWindow(QMainWindow):
                 return
             if stage == "save":
                 if not outcome["success"]:
+                    if service.phase == "RUNNING":
+                        self._interruption_notice_result = "中断待核对，原队列未完整保存；未请求停止。"
                     self._append_info(self.queue_output, "中断保存或停止待核对；原有材料保留。")
                 deferred = service.take_deferred()
                 if outcome["success"] and service.context.run is None and service.stopped:
                     MainWindow._archive_queue_interruption(self)
                 elif deferred is not None:
                     self._finish_run_after_summary(*deferred)
+                MainWindow._update_interruption_controls(self)
                 return
 
             run = self.queue_current
@@ -7236,13 +7463,25 @@ class MainWindow(QMainWindow):
                 self._record_task_elapsed(run, reason)
                 self._record_queue_elapsed(reason)
             if not service.stopped or service.activation.pending():
+                MainWindow._update_interruption_controls(self)
                 return
             # Once stopped, retire the old queue even if evidence still needs review.
             self.queue_pending.clear()
             self.queue_current = None
             self.queue_active = False
             self.queue_paused = False
+            archive_phase = service.phase
             self._release_download_lifecycle()
+            if service.phase == "IDLE":
+                if outcome["success"] and archive_phase == "ORIGINAL_FINISHED":
+                    self._interruption_notice_result = "原下载已结束，不生成空续跑任务。"
+                elif outcome["success"] and archive_phase == "READY_TO_RESUME":
+                    self._interruption_notice_result = (
+                        "原队列已保存且停止已确认，可另选任务；续跑需明确选择快照。"
+                    )
+                else:
+                    self._interruption_notice_result = "中断待核对，原队列已保存，但未能归档中断位置。"
+            MainWindow._update_interruption_controls(self)
             if outcome["success"]:
                 message = ("原队列已执行结束，已保存记录。" if reason == "已完成"
                            else "原队列已保存；请从所选快照预览继续。")
@@ -7265,6 +7504,9 @@ class MainWindow(QMainWindow):
         restore = getattr(getattr(self, "queue_current", None), "_resume_exit_restore", None)
         if restore is not None and restore.pending:
             return
+        diagnostics = getattr(self, "diagnostics", None)
+        if diagnostics is not None:
+            diagnostics.check_automatic()
         MainWindow._account_progress_poll(self)
         self._update_elapsed_labels()
         MainWindow._queue_monitor_refresh(self)
@@ -8492,6 +8734,11 @@ class MainWindow(QMainWindow):
         self._window_state_saved = True
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        run = getattr(self, "queue_current", None)
+        restore = getattr(run, "_resume_exit_restore", None)
+        if restore is not None and restore.pending and restore.close_after_restore:
+            event.ignore()
+            return
         if MainWindow._download_run_blocks_close(
             self
         ) or MainWindow._download_summary_is_active(self):
@@ -8520,6 +8767,24 @@ class MainWindow(QMainWindow):
             return
         if hasattr(self, "diagnostics"):
             self.diagnostics.stop()
+        if MainWindow._discard_waiting_download_post_action(self) is not None:
+            MainWindow._mark_queue_cancel_requested(self)
+            if MainWindow._submit_resume_exit_restore(
+                self, run, reason="已取消", close_after_restore=True
+            ):
+                MainWindow._queue_monitor_refresh(self)
+                event.ignore()
+                return
+            MainWindow._finish_stopped_queue(self, run, "已取消")
+        elif getattr(run, "resume_run_id", None):
+            post_action = MainWindow._active_download_post_action(self, run)
+            if post_action is not None:
+                if not post_action.close_after_stop:
+                    MainWindow._mark_queue_cancel_requested(self)
+                    post_action.close_after_stop = True
+                    MainWindow._request_download_post_stop(self, post_action)
+                event.ignore()
+                return
         if self.coordinator.has_active_tasks():
             startup_ending = (
                 getattr(self.controller, "startup_state", None)

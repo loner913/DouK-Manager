@@ -71,9 +71,28 @@ class ProgressParserTests(unittest.TestCase):
         p.line(line, 1)
         p.line(line, 2)
         p.line("【视频】another_private_name 文件下载成功", 3)
-        self.assertEqual((p.value.files, p.value.work_type, p.value.work_index), (2, "视频", 2))
+        self.assertEqual((p.value.files, p.value.work_type, p.value.work_status), (2, "视频", "文件下载成功"))
         self.assertNotIn("private", repr(p.value))
         self.assertTrue(all(isinstance(x, bytes) for x in p._files))
+
+    def test_work_status_only_changes_on_explicit_events_and_files_count_once(self):
+        p = self.parser(2)
+        p.line("开始处理第 1 个账号", 1)
+        for line in ("【视频】样例 Response Code: 200", "【视频】样例 文件大小 512 B"):
+            p.line(line, 2)
+        self.assertEqual((p.value.work_type, p.value.work_status, p.value.files), ("", "", 0))
+        p.line("【视频】样例 下载中断，错误信息：保密", 3)
+        self.assertEqual(p.value.work_status, "下载中断")
+        self.assertNotIn("保密", repr(p.value))
+        for record in ("【视频】样例", "【图集】照片_1", "【图集】照片_2", "【实况】样例_1", "【实况】样例_2"):
+            p.line(f"{record} 文件下载成功", 4)
+            p.line(f"{record} 文件下载成功", 5)
+        p.line("【图集】旧文件 文件已存在，跳过下载", 6)
+        self.assertEqual((p.value.work_type, p.value.work_status, p.value.files), ("图集", "跳过下载", 5))
+        p.line("【实况】样例_3 文件下载失败", 7)
+        self.assertEqual((p.value.work_type, p.value.work_status, p.value.files), ("实况", "文件下载失败", 5))
+        p.line("开始处理第 2 个账号", 8)
+        self.assertEqual((p.value.work_type, p.value.work_status, p.value.files), ("", "", 5))
 
     def test_out_of_order_index_never_moves_back_and_out_of_range_degrades(self):
         p = self.parser()

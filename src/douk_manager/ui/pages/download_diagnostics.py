@@ -39,6 +39,10 @@ def advice(d: Diagnosis, *, queue_available=False, log_available=False, busy=Fal
                       "原下载结果保持不变，队列空闲后可重新分析。" if busy else
                       "可以点“重新分析”，无需重新下载。原下载结果保持不变。",
                       action="" if busy else "重新分析")
+    if d.state == "not_applicable":
+        media = "、".join(d.non_video_downloads)
+        return Advice("本次无适用记录", "muted", "本次无适用记录",
+                      f"日志记录了{media}文件下载成功。本次没有可用于统计的视频恢复或换址记录。")
     if d.state != "done":
         title = f"仅确认 {d.anomalies:,} 个账号异常后完成" if d.anomalies else "日志不足以统计视频恢复和换址情况"
         if d.errors:

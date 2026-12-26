@@ -74,7 +74,14 @@ from douk_manager.core.result_dashboard import (
 )
 from douk_manager.integrations.collector import CollectorService, MigrationResult
 from douk_manager.integrations.indexer import IndexResult, IndexService
-from douk_manager.integrations.screenshots import ScreenshotPreview, ScreenshotResult, ScreenshotService
+from douk_manager.integrations.screenshots import (
+    ScreenshotArchiveIncomplete,
+    ScreenshotPreview,
+    ScreenshotResult,
+    ScreenshotService,
+    archive_counts,
+)
+from douk_manager.operation import OperationProgress
 from douk_manager.logging_setup import setup_logging
 from douk_manager.startup import (
     StartupSafetyResult,
@@ -88,6 +95,10 @@ if TYPE_CHECKING:
 
 class ControllerError(RuntimeError):
     pass
+
+
+class ScreenshotArchiveNeedsReview(ControllerError):
+    """The archive ran, but its result cannot be accepted as complete."""
 
 
 class ManagerController:
@@ -1697,21 +1708,44 @@ class ManagerController:
                 key = (timing, service.context.current_template_id if timing == "batch" else None, action)
                 status = service.post_states().get(key)
                 if status in {"COMPLETED", "DISABLED"}:
+                    if context is not None and enabled:
+                        phase = "completed" if status == "COMPLETED" else "disabled"
+                        text = completed_text if status == "COMPLETED" else f"{label}未启用"
+                        context.report_progress(OperationProgress(f"queue_post:{action}:{phase}", text))
                     continue
                 if status in {"RUNNING", "FAILED", "UNCERTAIN"}:
                     raise ControllerError("POST_ACTION_REQUIRES_REVIEW")
                 service.post_event(timing, action, "RUNNING" if enabled else "DISABLED")
             if not enabled:
                 continue
+            phase, text = "completed", completed_text
             try:
                 if context is not None:
-                    from .operation import OperationProgress
                     context.report_progress(OperationProgress(f"queue_post:{action}:running", running_text))
                 kwargs = {"context": context}
                 if post_options is not None:
                     kwargs["post_options"] = post_options
-                result = execute(**kwargs)
-                messages.append(f"截图归档：{result.moved}张" if action == "screenshots" else result.display_summary(label))
+                try:
+                    result = execute(**kwargs)
+                except ScreenshotArchiveIncomplete as exc:
+                    raise ScreenshotArchiveNeedsReview(str(exc)) from exc
+                if action == "screenshots":
+                    archived, retained = archive_counts(result)
+                    planned = getattr(getattr(result, "preview", None), "movable", None)
+                    if (archived is None or retained is None or type(planned) is not int
+                            or archived + retained != planned):
+                        raise ScreenshotArchiveNeedsReview("截图归档结果不完整，请核对收件箱和归档目录。")
+                    if retained:
+                        raise ScreenshotArchiveNeedsReview(
+                            f"已归档 {archived} 张，{retained} 张已复制但源图未删除，请核对两处图片。"
+                        )
+                    if archived:
+                        messages.append(f"截图归档：{archived}张")
+                    else:
+                        phase, text = "empty", "无可归档截图"
+                        messages.append(text)
+                else:
+                    messages.append(result.display_summary(label))
                 if tracked:
                     service.post_event(timing, action, "COMPLETED")
             except Exception:
@@ -1722,6 +1756,5 @@ class ManagerController:
                         pass  # Durable RUNNING/incomplete append remains uncertain.
                 raise
             if context is not None:
-                from .operation import OperationProgress
-                context.report_progress(OperationProgress(f"queue_post:{action}:completed", completed_text))
+                context.report_progress(OperationProgress(f"queue_post:{action}:{phase}", text))
         return messages

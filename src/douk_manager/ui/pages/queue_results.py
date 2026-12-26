@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...core.download_summary import AccountStatus, DownloadSummary, _has_traceable_partial_details
-from ...queue_timing import clock_text
+from ...queue_timing import clock_text, template_metrics
 from ..dialogs.master_persist_confirm import ContentSizedLabel
 from ..theme.tokens import LIGHT_THEME, PageColors
 
@@ -152,6 +152,7 @@ class ResultPresentation:
     warning: str
     counts: tuple[int, ...] = ()
     metrics: tuple[int | None, ...] = ()
+    partial_metrics: tuple[bool, ...] = ()
     coverage: str = ""
     notes: tuple[str, ...] = ()
     identity: str = ""
@@ -160,6 +161,9 @@ class ResultPresentation:
 
 def present_result(summary, progress):
     """Keep identity, primary status, work coverage and file evidence separate."""
+    statistics = template_metrics(summary, progress)
+    metrics = tuple(metric.value for metric in statistics)
+    partial = tuple(metric.value is not None and not metric.complete for metric in statistics)
     if not summary.located.reliable or (
         not (summary.complete and summary.reliable) and not _has_traceable_partial_details(summary)
     ):
@@ -198,32 +202,23 @@ def present_result(summary, progress):
         issues.append("仅列已确认部分")
     identity = (f"实际开始 {summary.started_text} 个　·　已确认身份 "
                 f"{summary.started_count + summary.unclassified:,} 个　·　身份待核对 {summary.unidentified:,} 个")
-    files = None
-    if (progress and progress.logged_total == summary.planned_count and not progress.mismatch
-            and not progress.unavailable and not progress.interrupted and not progress.skipped_lines
-            and progress.terminal_count is not None):
-        files = progress.files
-    metrics = (None, None, None, files)
-    if works:
-        metrics = (sum(w.filtered for w in works), sum(w.downloaded for w in works),
-                   sum(w.skipped for w in works), files)
-    coverage = f"作品统计覆盖 {len(works):,} 个有完整作品计数的账号" if works else "作品统计未确认"
+    coverage = f"作品统计覆盖 {len(works):,} 个有完整作品计数的账号" if works else "无完整的账号作品计数"
     notes = []
-    partial = sum(a.status != AccountStatus.DOWNLOADED and bool(a.works and a.works.downloaded)
-                  for a in summary.started_outcomes)
-    if partial:
+    partial_downloads = sum(a.status != AccountStatus.DOWNLOADED and bool(a.works and a.works.downloaded)
+                            for a in summary.started_outcomes)
+    if partial_downloads:
         uncertain = summary.lower_bound or summary.actual_started != summary.started_count or any(
             a.status in (AccountStatus.ERROR, AccountStatus.INTERRUPTED)
             and (not a.works or a.works.downloaded is None) for a in summary.started_outcomes
         )
-        number = primary[AccountStatus.DOWNLOADED] + partial
+        number = primary[AccountStatus.DOWNLOADED] + partial_downloads
         notes.append(f"有新增的账号（含部分下载）{'至少 ' if uncertain else ''}{number:,} 个，"
-                     f"其中 {partial:,} 个属于其他主状态。")
+                     f"其中 {partial_downloads:,} 个属于其他主状态。")
     if summary.completed_with_anomaly:
         notes.append(f"{len(summary.completed_with_anomaly):,} 个账号异常后完成，已计入上方分类。")
     if summary.unclassified:
         identity += f"　·　统计冲突 {summary.unclassified:,} 个"
-    return ResultPresentation(" · ".join(issues), counts, metrics, coverage, tuple(notes),
+    return ResultPresentation(" · ".join(issues), counts, metrics, partial, coverage, tuple(notes),
                               identity, _detail_rows(summary))
 
 
@@ -293,7 +288,8 @@ class _TimingDelegate(QStyledItemDelegate):
         sequence = index.data(SEQUENCE_ROLE)
         value = index.data()
         source = ""
-        if index.column() in (1, 2) and value.endswith("）") and "（" in value:
+        column = index.column()
+        if value and column not in (0, 3) and value.endswith("）") and "（" in value:
             value, source = value[:-1].split("（", 1)
         elif value == "— 未等待":
             value, source = "—", "未等待"
@@ -321,9 +317,9 @@ class _TimingDelegate(QStyledItemDelegate):
             painter.drawRoundedRect(badge, 5, 5)
             painter.setPen(QColor(palette.primary_on_selected))
             painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, str(sequence))
-            rect.adjust(width + 7, 0, -width - 7, 0)
+            rect.adjust(width + 7, 0, 0, 0)
             painter.setPen(foreground)
-            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter,
+            painter.drawText(rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                              item.fontMetrics.elidedText(value, Qt.TextElideMode.ElideMiddle, max(0, rect.width())))
         else:
             half = item.fontMetrics.height() + 2
@@ -389,9 +385,12 @@ class _MetricGrid(QFrame):
             self.dividers[i].setVisible(col != 0)
             self.grid.addWidget(cell, row, col)
 
-    def set_values(self, values):
-        for label, value in zip(self.values, values):
-            label.setText("未确认" if value is None else f"{value:,} 个")
+    def set_values(self, values, partial=()):
+        for index, (label, value) in enumerate(zip(self.values, values)):
+            text = "未确认" if value is None else f"{value:,} 个"
+            if index < len(partial) and partial[index]:
+                text += "（部分）"
+            label.setText(text)
         self.setVisible(bool(values))
 
 
@@ -414,20 +413,25 @@ class QueueResults(QFrame):
         timing_layout = QVBoxLayout(self.timing_card)
         timing_layout.setContentsMargins(12, 6, 12, 10)
         timing_layout.setSpacing(9)
-        self.toggle = queue_disclosure("本次队列耗时明细")
+        self.toggle = queue_disclosure("本次队列明细")
         timing_layout.addWidget(self.toggle, 0, Qt.AlignmentFlag.AlignLeft)
         self.timing_body = QFrame()
         timing_layout.addWidget(self.timing_body)
         timing_body = QVBoxLayout(self.timing_body)
         timing_body.setContentsMargins(0, 0, 0, 2)
         timing_body.setSpacing(10)
-        self.table = QTableWidget(0, 4)
-        self.table.setAccessibleName("本次队列各模板耗时和累计")
-        self.table.setHorizontalHeaderLabels(["执行顺序 / 模板名称", "下载用时", "等待查看", "状态"])
+        headers = ("执行顺序 / 模板名称", "下载用时", "等待查看", "状态", *WORK_LABELS)
+        self.table = QTableWidget(0, len(headers))
+        self.table.setAccessibleName("本次队列各模板耗时、作品及文件统计")
+        self.table.setHorizontalHeaderLabels(headers)
         self.table.verticalHeader().hide()
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        table_header = self.table.horizontalHeader()
+        table_header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        table_header.setMinimumSectionSize(82)
+        table_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        table_header.resizeSection(0, 176)
         self.table.setMinimumWidth(0)
         self.table.setMinimumHeight(0)
         self.table.setWordWrap(False)
@@ -438,7 +442,7 @@ class QueueResults(QFrame):
         timing_body.addWidget(self.table)
         self.total = _caption(role="strong")
         timing_body.addWidget(self.total)
-        timing_body.addWidget(_caption("未等待按零计，未确认项不计入已知小计。"))
+        timing_body.addWidget(_caption("按本轮已启动模板累计。未等待按零计，统计有缺项时显示已知小计。"))
         self.panel = QFrame()
         self.panel.setObjectName("queueResultCard")
         self.panel.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
@@ -590,7 +594,7 @@ class QueueResults(QFrame):
 
     def _update_toggle(self):
         action = "收起" if self.toggle.isChecked() else "展开"
-        self.toggle.setText(f"{action}本次队列耗时明细　·　已启动 {len(self._clock.rows)} 个模板")
+        self.toggle.setText(f"{action}本次队列明细　·　已启动 {len(self._clock.rows)} 个模板")
 
     def _fold(self, checked):
         self._update_toggle()
@@ -606,15 +610,19 @@ class QueueResults(QFrame):
         timing = self._clock
         now = timing.end if timing.end is not None else self._now
         key = (len(timing.rows), timing.current.values(now), self._status, timing.end,
-               timing.current.outcome, int(now - timing.start))
+               timing.current.outcome, timing.current.metrics, int(now - timing.start))
         if self._table_key == key:
             return
         self._table_key = key
         rows = timing.rows
         self.table.setRowCount(len(rows) + 1)
         for i, row in enumerate(rows):
-            self._line(i, (row.name, *row.values(now), row.outcome or self._status), sequence=i + 1)
-        self._line(len(rows), ("累计", *timing.totals(now), timing.reason or "进行中"))
+            metrics = ["未确认" if m.value is None else f"{m.value:,}" + ("（部分）" if not m.complete else "")
+                       for m in row.metrics]
+            self._line(i, (row.name, *row.values(now), row.outcome or self._status, *metrics), sequence=i + 1)
+        totals = [f"未确认（{n} 项）" if value is None else f"{value:,}" + (f"（{n} 项未确认）" if n else "")
+                  for value, n in timing.metric_totals()]
+        self._line(len(rows), ("累计", *timing.totals(now), timing.reason or "进行中", *totals))
         self._color_totals()
         row_height = max(46, 2 * self.table.fontMetrics().height() + 12)
         self.table.verticalHeader().setDefaultSectionSize(row_height)
@@ -706,7 +714,7 @@ class QueueResults(QFrame):
         self.scope.setVisible(bool(model.counts))
         self.accounts.set_values(model.counts)
         self.work_section.setVisible(bool(model.metrics))
-        self.works.set_values(model.metrics)
+        self.works.set_values(model.metrics, model.partial_metrics)
         self.work_coverage.setText(model.coverage)
         self.notes.setText("\n".join(model.notes))
         self.notes.setVisible(bool(model.notes))

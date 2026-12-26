@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .activity_state import ActivitySnapshot
+from .activity_state import ActivitySnapshot, TaskEntry
 
 
 _RESOURCE_LABELS = {
@@ -30,6 +30,21 @@ _ACTIVE_STATES = frozenset({'RUNNING', 'CANCELLING'})
 def resource_labels(keys: tuple[str, ...]) -> tuple[str, ...]:
     """Unknown internal keys must not become user-facing text."""
     return tuple(dict.fromkeys(_RESOURCE_LABELS.get(k, '其他受保护资源') for k in keys))
+
+
+def resource_blockers(keys: tuple[str, ...] | frozenset[str], snapshot: ActivitySnapshot) -> tuple[TaskEntry, ...]:
+    return tuple(
+        task for task in snapshot.tasks
+        if task.state in _ACTIVE_STATES and set(task.resource_keys).intersection(keys)
+    )
+
+
+def resource_use_text(blockers: tuple[TaskEntry, ...], keys: tuple[str, ...] | frozenset[str]) -> str:
+    parts = []
+    for task in blockers:
+        shared = tuple(key for key in task.resource_keys if key in keys)
+        parts.append(f'「{task.title}」正在使用' + '、'.join(resource_labels(shared)))
+    return '；'.join(parts)
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,21 +97,17 @@ def rejection_conflict(
         reason = startup_reason('CLOSING')
         return Conflict(request.action_id, request.title, reason.reason_text,
                         reason.unlock_hint, severity=reason.severity, source='rejection')
-    active = tuple(task for task in snapshot.tasks if task.state in _ACTIVE_STATES)
     if request.reason_kind == 'duplicate':
-        blockers = tuple(task for task in active if task.task_id in duplicate_task_ids)
+        blockers = tuple(task for task in snapshot.tasks
+                         if task.state in _ACTIVE_STATES and task.task_id in duplicate_task_ids)
         if not blockers:
             return None
         text = f'「{request.title}」正在进行，无需重复启动。'
     elif request.reason_kind == 'resource':
-        blockers = tuple(task for task in active if set(task.resource_keys).intersection(request.resource_keys))
+        blockers = resource_blockers(request.resource_keys, snapshot)
         if not blockers:
             return None
-        parts = []
-        for task in blockers:
-            keys = tuple(k for k in task.resource_keys if k in request.resource_keys)
-            parts.append(f'「{task.title}」正在使用' + '、'.join(resource_labels(keys)))
-        text = '；'.join(parts) + f'。「{request.title}」未启动。'
+        text = resource_use_text(blockers, request.resource_keys) + f'。「{request.title}」未启动。'
     else:
         return Conflict(request.action_id, request.title, '上次操作暂未启动。',
                         '请回到原入口检查提示，再手动重试。', severity='warning', source='rejection')

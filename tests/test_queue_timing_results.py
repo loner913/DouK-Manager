@@ -14,7 +14,7 @@ from douk_manager.core.download_summary import (
 )
 from douk_manager.gui import MainWindow
 from douk_manager.queue_monitor import QueueMonitorState
-from douk_manager.queue_timing import QueueTiming, clock_text
+from douk_manager.queue_timing import QueueMetric, QueueTiming, clock_text
 from douk_manager.ui.pages.queue_page import QueueMonitorWidget
 from douk_manager.ui.pages.queue_results import DETAIL_COLUMNS, SEQUENCE_ROLE, present_result
 
@@ -36,6 +36,12 @@ def sample_run(name="合成.json", seconds=4550, *, keep=True, n=500, files=200)
     return SimpleNamespace(task_template=name, pause_after_exit=keep, _progress_snapshot=snap)
 
 
+def work_summary(filtered, downloaded, skipped):
+    summary = example_summary((1, 0, 0, 0, 0, 0))
+    return replace(summary, started_outcomes=(replace(summary.started_outcomes[0],
+                   works=WorkCounts(filtered, downloaded, skipped)),))
+
+
 def mixed_queue():
     timing = QueueTiming(0)
     for name, start, duration, wait in (
@@ -55,6 +61,45 @@ def mixed_queue():
 
 
 class ClockTests(unittest.TestCase):
+    def test_queue_metrics_keep_execution_rows_and_ignore_stale_or_repeated_summaries(self):
+        timing = QueueTiming(0)
+        first = sample_run("同名.json", n=1, files=92)
+        timing.begin(first, 0)
+        timing.record_summary(first, work_summary(76, 48, 28))
+        timing.record_summary(first, work_summary(7, 7, 0))
+        timing.finish(first, 3, "已完成")
+        second = sample_run("同名.json", n=1, files=42)
+        timing.begin(second, 4)
+        timing.record_summary(first, work_summary(7, 7, 0))
+        self.assertIsNone(timing.summary)
+        self.assertEqual(timing.metric_totals(), [(76, 1), (48, 1), (28, 1), (92, 1)])
+        timing.record_summary(second, work_summary(59, 33, 26))
+        timing.finish(second, 8, "已完成")
+        self.assertEqual(timing.metric_totals(), [(135, 0), (81, 0), (54, 0), (134, 0)])
+        self.assertEqual([row.name for row in timing.rows], ["同名.json", "同名.json"])
+        self.assertEqual(QueueTiming(12).metric_totals(), [])
+
+    def test_queue_metrics_preserve_zero_partial_and_unconfirmed_independently(self):
+        timing = QueueTiming(0)
+        first = sample_run(n=1, files=0)
+        timing.begin(first, 0)
+        timing.record_summary(first, work_summary(0, 0, 0))
+        timing.finish(first, 1, "已完成")
+        self.assertEqual(timing.current.metrics, (QueueMetric(0, True),) * 4)
+        second = sample_run(n=1, files=3)
+        second._progress_snapshot = replace(second._progress_snapshot, terminal_count=None, interrupted=True)
+        timing.begin(second, 2)
+        partial = replace(work_summary(5, None, 0), complete=False, exit_code=1)
+        timing.record_summary(second, partial)
+        timing.finish(second, 3, "已取消")
+        self.assertEqual(timing.current.metrics, (QueueMetric(5), QueueMetric(), QueueMetric(0), QueueMetric(3)))
+        self.assertEqual(timing.metric_totals(), [(5, 1), (0, 1), (0, 1), (3, 1)])
+        third = sample_run(n=1, files=0)
+        third._progress_snapshot = replace(third._progress_snapshot, logged_total=None)
+        timing.begin(third, 4)
+        timing.finish(third, 5, "汇总失败")
+        self.assertEqual(timing.current.metrics, (QueueMetric(),) * 4)
+
     def test_mixed_review_and_distinct_queue_elapsed(self):
         timing = mixed_queue()
         self.assertEqual(timing.totals(99999), ("04:31:40", "01:40:00"))
@@ -208,6 +253,39 @@ class ResultsTests(unittest.TestCase):
                 return
             QTest.qWait(10)
         self.fail("Disclosure did not finish closing")
+
+    def test_visible_queue_detail_retains_first_metrics_during_second_template(self):
+        from tests.test_overview_local_integration import overview_window
+
+        with overview_window(populate=False) as window:
+            monitor = window.queue_monitor_widget
+            panel = monitor.results
+            timing = QueueTiming(0)
+            first = sample_run("同名.json", n=1, files=92)
+            second = sample_run("同名.json", n=1, files=42)
+            timing.begin(first, 0)
+            timing.record_summary(first, work_summary(76, 48, 28))
+            timing.finish(first, 3, "已完成")
+            timing.begin(second, 4)
+            panel.refresh(timing, second._progress_snapshot, "下载中", 2, 5)
+            panel.toggle.setChecked(True)
+
+            def stats(row):
+                return [panel.table.item(row, col).text() for col in range(4, 8)]
+
+            self.assertEqual(stats(0), ["76", "48", "28", "92"])
+            self.assertEqual(stats(1), ["未确认"] * 4)
+            self.assertEqual(stats(2), [f"{n}（1 项未确认）" for n in (76, 48, 28, 92)])
+            timing.record_summary(second, work_summary(59, 33, 26))
+            panel.refresh(timing, second._progress_snapshot, "下载中", 2, 5)
+            self.assertEqual(stats(1), ["59", "33", "26", "42"])
+            self.assertEqual(stats(2), ["135", "81", "54", "134"])
+            restarted = QueueTiming(10)
+            restarted.begin(sample_run(n=1), 10)
+            panel.refresh(restarted, None, "下载中", 1, 10)
+            panel.toggle.setChecked(True)
+            self.assertEqual(panel.table.rowCount(), 2)
+            self.assertEqual(stats(0), ["未确认"] * 4)
 
     def test_closing_timing_table_releases_unused_height_in_queue_page(self):
         from PySide6.QtTest import QTest
@@ -401,7 +479,9 @@ class ResultsTests(unittest.TestCase):
         self.assertIn("60 个账号", model.notes[-1])
         self.assertIn("2 个处理异常", model.warning)
         self.assertTrue(any(row[:2] == ("A999", "处理异常") for row in model.details))
-        self.assertIsNone(present_result(summary, replace(snap, skipped_lines=1)).metrics[-1])
+        partial = present_result(summary, replace(snap, skipped_lines=1))
+        self.assertEqual(partial.metrics[-1], 1878)
+        self.assertTrue(partial.partial_metrics[-1])
         for i in range(20):
             accounts[i] = replace(accounts[i], works=WorkCounts(6 if i==0 else 3,1,1))
         issue = present_result(replace(summary, started_outcomes=tuple(accounts)), snap).warning

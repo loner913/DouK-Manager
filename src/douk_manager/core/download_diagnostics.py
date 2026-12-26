@@ -1,4 +1,4 @@
-"""Task-local recovery evidence. Only aggregate numbers may leave the reader."""
+"""Task-local recovery evidence. Keep only aggregates and fixed media categories."""
 from __future__ import annotations
 
 import re
@@ -23,6 +23,7 @@ class Diagnosis:
     failed: int = 0
     ambiguous_files: bool = False
     incomplete: bool = False
+    non_video_downloads: tuple[str, ...] = ()
 
     @property
     def unique(self):
@@ -62,6 +63,7 @@ _ANCHOR = re.compile(r"共有\s*(\d{1,9})\s*个账号的作品等待下载")
 _END = re.compile(r"程序共处理\s*(\d{1,9})\s*个账号[，,]\s*成功\s*\d+\s*个[，,]\s*失败\s*\d+\s*个")
 _ACTION = re.compile(r"作品 (\d{1,24}) 下载未完成，尝试(刷新原画地址|回退到接口最佳候选地址|切换同一画质的备用地址)")
 _VIDEO = re.compile(r"【视频】(.{1,512}?) (文件下载成功|文件下载失败|下载中断，错误信息：.*)")
+_NON_VIDEO_SUCCESS = re.compile(r"【(实况|图集)】.{1,512} 文件下载成功")
 # Match whole decimal fields only. Never infer a work from a nearby line.
 _ID = re.compile(r"(?<!\d)[0-9]{15,24}(?!\d)")
 _LIMIT = 100_000
@@ -82,6 +84,7 @@ class _Evidence:
         self.finished = {}
         self.last_index = 0
         self.recognised = False
+        self.non_video_downloads = set()
 
     def line(self, raw):
         if self.invalid:
@@ -129,6 +132,11 @@ class _Evidence:
             self.invalid = True
             return
         if not text.startswith("【视频】"):
+            if match := _NON_VIDEO_SUCCESS.fullmatch(text):
+                if self.current is None:
+                    self.invalid = True
+                else:
+                    self.non_video_downloads.add(match[1])
             return
         match = _VIDEO.fullmatch(text)
         if not match:
@@ -159,6 +167,9 @@ class _Evidence:
                 or self.started != self.source.accounts):
             return replace(base, state="partial" if base.anomalies or base.errors else "unavailable")
         if not self.recognised and not self.finished and not self.interrupted and not base.zero:
+            if self.non_video_downloads and not (base.incomplete or base.errors or base.anomalies):
+                return replace(base, state="not_applicable",
+                               non_video_downloads=tuple(sorted(self.non_video_downloads)))
             return replace(base, state="unavailable")
         # A work appearing in multiple accounts must settle independently.
         outcomes = {}

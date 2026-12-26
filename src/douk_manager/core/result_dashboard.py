@@ -200,6 +200,19 @@ class ResultDashboardService:
             self._index_cache = result
         return result
 
+    def completed_task_entry(
+        self, task_log: Path, task_template: str, ended_at: datetime
+    ) -> DashboardTaskIndexEntry | None:
+        """Index a manager-owned task whose summary has just been written."""
+        try:
+            path = self._validated_task_path(task_log)
+            fingerprint = self._fingerprint(path)
+        except (OSError, DashboardTaskUnavailableError):
+            return None
+        if fingerprint.size > _MAX_LOG_BYTES:
+            return None
+        return DashboardTaskIndexEntry(path, fingerprint, task_template, ended_at, "ready", "")
+
     def selected_task(
         self,
         task_log: Path,

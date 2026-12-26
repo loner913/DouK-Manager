@@ -13,7 +13,9 @@ from .download_summary import _FILTERED_RE, _RUN_ANCHOR_RE, _START_RE
 _TERMINAL = re.compile(r"^程序共处理\s*(\d+)\s*个账号[，,]\s*成功\s*(\d+)\s*个[，,]\s*失败\s*(\d+)\s*个")
 _DURATION = re.compile(r"[，,]\s*耗时\s*(\d{1,9})\s*分钟\s*([0-5]?\d)\s*秒")
 _SENSITIVE = re.compile(r"昵称\s*[:：]|标题\s*[:：]|文件路径|URL\s*[:：]|Headers\s*[:：]", re.I)
-_WORK = re.compile(r"^【(视频|图集|实况)】")
+_WORK = re.compile(
+    r"^【(视频|图集|实况)】.+? (文件下载成功|文件下载失败|下载中断[，,].*|.+[，,]跳过下载)$"
+)
 _FILE = re.compile(r"^【[^】]{1,12}】.+ 文件下载成功$")
 _LIMIT = 64 * 1024
 
@@ -26,7 +28,7 @@ class DownloadProgressSnapshot:
     current: int = 0
     files: int = 0
     work_type: str = ""
-    work_index: int = 0
+    work_status: str = ""
     last_activity: float | None = None
     terminal_count: int | None = None
     unavailable: bool = False
@@ -53,6 +55,10 @@ class DownloadProgressSnapshot:
         return (not self.mismatch and not self.unavailable and not self.interrupted and not self.limited
                 and self.planned > 0 and self.terminal_count == self.planned)
 
+    @property
+    def files_complete(self) -> bool:
+        return self.finished and self.logged_total == self.planned and not self.skipped_lines
+
     def quiet(self, now: float) -> bool:
         return (not self.mismatch and not self.unavailable and not self.interrupted
                 and not self.limited and self.terminal_count is None and self.current > 0
@@ -72,7 +78,6 @@ class ProgressParser:
         self.source: str | None = None
         self._out_of_order = False
         self._files: set[bytes] = set()
-        self._works: dict[str, dict[bytes, int]] = {}
 
     def unavailable(self, value=True):
         self.value = replace(self.value, unavailable=value)
@@ -114,6 +119,8 @@ class ProgressParser:
                 self._out_of_order = True
                 return
             else:
+                if index > self.value.current:
+                    self.value = replace(self.value, work_type="", work_status="")
                 self.value = replace(self.value, limited=False, current=max(index, self.value.current),
                                      completed=max(index - 1, self.value.completed))
         elif terminal:
@@ -133,15 +140,14 @@ class ProgressParser:
             # The authority regex is reused, but this is a work count, not accounts.
             pass
         else:
-            work = _WORK.match(text)
+            work = _WORK.fullmatch(text)
             if work:
-                kind = work.group(1)
-                # A filename/title is used only as a one-way key, never displayed.
-                key_text = re.sub(r" (?:文件下载成功|存在下载记录或文件已存在，跳过下载)$", "", text)
-                key = hashlib.sha256(key_text.encode("utf-8")).digest()
-                items = self._works.setdefault(kind, {})
-                items.setdefault(key, len(items) + 1)
-                self.value = replace(self.value, work_type=kind, work_index=items[key])
+                kind, status = work.groups()
+                if status.startswith("下载中断"):
+                    status = "下载中断"
+                elif status.endswith("跳过下载"):
+                    status = "跳过下载"
+                self.value = replace(self.value, work_type=kind, work_status=status)
             if _FILE.fullmatch(text):
                 key = hashlib.sha256(text.encode("utf-8")).digest()
                 self._files.add(key)

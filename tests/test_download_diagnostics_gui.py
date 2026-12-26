@@ -1,21 +1,26 @@
 """Exercise the actual dashboard, queue and worker with local synthetic records."""
 from dataclasses import replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 import time
 import unittest
 from unittest.mock import patch
 
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint, QTimer, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
+from douk_manager.background import ClosePolicy, TaskSpec
 from douk_manager.core.download_diagnostics import Diagnosis, Source
+from douk_manager.core.download_summary import format_summary_for_task_log
 from douk_manager.queue_timing import QueueTiming
 from douk_manager.ui.pages.download_diagnostics import advice
-from tests.test_download_diagnostics import sample, RETURN, OK
+from douk_manager.ui_messages import format_information
+from tests.test_download_diagnostics import sample, RETURN, OK, LIVE_OK
 from tests.test_overview_local_integration import overview_window, settle
-from tests.test_queue_timing_results import example_summary, sample_run
+from tests.test_queue_timing_results import example_summary, sample_run, work_summary
 
 
 def wait_until(test):
@@ -27,21 +32,43 @@ def wait_until(test):
         time.sleep(.01)
 
 
-def prepare(w, number=1):
+def prepare(w, number=1, *, summarize=True, events=(RETURN, OK), summary=None):
     timing = w._queue_timing if number > 1 else QueueTiming(0)
     w._queue_timing = timing
     run = sample_run("重复名称.json", n=1)
-    run.task_log = Path.cwd() / f"task-{number}.log"
+    run.task_log = w.controller.result_dashboard.log_directory / f"DownloadTask_{number}.log"
     timing.begin(run, number)
     d = w.diagnostics
     d.begin(timing)
-    src = sample(Path.cwd()/f"segment-{number}.log",[RETURN,OK])
-    summary = example_summary((1,0,0,0,0,0))
-    summary = replace(summary,located=replace(summary.located,segments=src.segments))
-    timing.summary = summary
-    w.queue_monitor_widget.results.refresh(timing,run._progress_snapshot,"已完成",number,number)
-    d.remember(timing,run,summary)
+    if summarize:
+        finish_summary(w, events, summary=summary)
     return d
+
+
+def finish_summary(w, events=(RETURN, OK), *, summary=None):
+    timing = w._queue_timing
+    run = timing.run
+    number = len(timing.rows)
+    run.task_log.parent.mkdir(parents=True, exist_ok=True)
+    segments = sample(run.task_log.with_name(f"segment-{number}.log"), events).segments if events is not None else ()
+    if summary is None:
+        summary = example_summary((1,0,0,0,0,0))
+    summary = replace(summary, located=replace(summary.located, segments=segments))
+    timing.summary = summary
+    ended = datetime(2026, 12, 25, 18, 0) + timedelta(seconds=number)
+    header = format_information("Started", f"Task template: {run.task_template}",
+                                at=ended - timedelta(seconds=1), merge=True, include_date=True)
+    run.task_log.write_text(header + "\n\n" + format_summary_for_task_log(summary, ended), encoding="utf-8")
+    w.queue_monitor_widget.results.refresh(timing,run._progress_snapshot,"已完成",number,number)
+    w.diagnostics.remember(timing, run, summary, ended_at=ended)
+
+
+def select_entry(w, entry):
+    selector = w.dashboard_task_selector
+    index = selector.findData(entry.key)
+    if index < 0:
+        raise AssertionError("completed task is missing from the dashboard selector")
+    selector.setCurrentIndex(index)
 
 
 class GuidanceTests(unittest.TestCase):
@@ -70,6 +97,27 @@ class GuidanceTests(unittest.TestCase):
 
 
 class SessionTests(unittest.TestCase):
+    def test_live_download_has_matching_queue_and_dashboard_guidance(self):
+        with overview_window(populate=False) as w:
+            w.navigate_to_page_label("下载队列")
+            d = prepare(w, events=[LIVE_OK], summary=work_summary(11, 1, 10))
+            timing = w._queue_timing
+            timing.reason, timing.end = "已完成", 10
+            d.ended(timing)
+            wait_until(lambda: d.latest.result.state == "not_applicable")
+            queue_card = w.queue_monitor_widget.results.diagnostic
+            self.assertEqual(queue_card.brief.text(), "本次无适用记录")
+            queue_card.jump.click()
+            settle(w)
+            panel = d.panel
+            self.assertTrue(panel.isVisible())
+            self.assertEqual(panel.title.text(), queue_card.brief.text())
+            self.assertIn("实况文件下载成功", panel.step.text())
+            self.assertIn("视频恢复或换址记录", panel.step.text())
+            self.assertTrue(panel.footer.isHidden())
+            self.assertTrue(panel.details.isHidden())
+            self.assertTrue(panel.action.isHidden())
+
     def test_auto_analysis_opens_dashboard_and_reflows(self):
         with overview_window(populate=False) as w:
             w.resize(1280,900)
@@ -113,32 +161,216 @@ class SessionTests(unittest.TestCase):
             QTest.qWait(80)
             self.assertTrue(w.log_stats_content.isHidden())
 
-    def test_next_template_does_not_wait_or_show_old_results(self):
+    def test_review_wait_and_next_download_allow_manual_analysis(self):
         with overview_window(populate=False) as w:
-            w.queue_active=True
-            d=prepare(w)
-            first=d.latest
-            d.start(first)
+            try:
+                w.queue_active = True
+                w.controller._last_engine_running = True
+                d = prepare(w)
+                first = d.latest
+                d.open()
+                self.assertEqual(d.panel.action.text(), "开始分析")
+                settle(w)
+                self.assertEqual(w._dashboard_snapshot.fingerprint.normalized_path, first.key)
+                d.panel.action.click()
+                wait_until(lambda: first.result.state == "done")
+                prepare(w, 2, summarize=False)
+                self.assertIsNone(d.latest)
+                self.assertIs(d.selected, first)
+                self.assertEqual(first.result.succeeded, 1)
+                self.assertTrue(w.queue_active)
+                self.assertFalse(w._queue_start_waiting_for_log_stats)
+                self.assertTrue(w.queue_monitor_widget.results.diagnostic.isHidden())
+            finally:
+                w.queue_active = False
+                w.controller._last_engine_running = False
+
+    def test_manual_result_returns_to_original_template_after_switch(self):
+        release = Event()
+        def analyse(source, context):
+            release.wait(5)
+            return Diagnosis("done", recovered=7)
+        with overview_window(populate=False) as w, patch(
+                "douk_manager.ui.pages.diagnostic_session.diagnose", analyse):
+            try:
+                d = prepare(w)
+                first = d.latest
+                w.queue_active = True
+                prepare(w, 2, summarize=False)
+                select_entry(w, first)
+                d.panel.action.click()
+                self.assertIs(d.job[0], first)
+                finish_summary(w)
+                second = d.latest
+                self.assertNotEqual(first.key, second.key)
+                self.assertEqual(first.name, second.name)
+                select_entry(w, second)
+                release.set()
+                wait_until(lambda: first.result.state == "done")
+                self.assertEqual(first.result.recovered, 7)
+                self.assertEqual(second.result.state, "pending")
+                self.assertIs(d.selected, second)
+                self.assertIn("第 2 个模板", d.panel.position.text())
+                self.assertTrue(w.queue_active)
+            finally:
+                release.set()
+                w.queue_active = False
+
+    def test_whole_queue_auto_waits_for_owned_exit_and_reuses_manual_result(self):
+        with overview_window(populate=False) as w:
+            try:
+                d = prepare(w)
+                first = d.latest
+                w.queue_active = True
+                prepare(w, 2, summarize=False)
+                select_entry(w, first)
+                d.panel.action.click()
+                wait_until(lambda: first.result.state == "done")
+                finish_summary(w, events=None)
+                second = d.latest
+                prepare(w, 3)
+                third = d.latest
+                timing = w._queue_timing
+                timing.reason, timing.end = "已完成", 10
+                w.queue_active = False
+                w.controller._last_engine_running = True
+                owned = SimpleNamespace(running=True)
+                with patch.object(w.controller.engine, "current", owned), patch.object(d, "start", wraps=d.start) as started:
+                    select_entry(w, second)
+                    d.ended(timing)
+                    wait_until(lambda: d._waiting_reason == "下载引擎尚未退出")
+                    self.assertIn("无需操作", d.panel.step.text())
+                    self.assertEqual(d.panel.action.text(), "手动分析")
+                    started.assert_not_called()
+                    owned.running = False
+                    wait_until(lambda: third.result.state == "done")
+                    d.ended(timing)
+                    w._poll_processes()
+                    self.assertEqual([call.args[0].number for call in started.call_args_list], [2, 3])
+                    self.assertTrue(all(call.kwargs["automatic"] for call in started.call_args_list))
+                self.assertEqual(first.result.succeeded, 1)
+                self.assertEqual(second.result.state, "unavailable")
+                self.assertEqual(third.result.succeeded, 1)
+            finally:
+                w.queue_active = False
+                w.controller._last_engine_running = False
+
+    def test_open_completed_summary_while_other_result_task_holds_resource(self):
+        release = Event()
+        with overview_window(populate=False) as w:
+            d = prepare(w)
+            first = d.latest
+            prepare(w, 2)
+            settle(w)
+            spec = TaskSpec(task_type="synthetic_result_summary", display_name="合成结果汇总",
+                            resource_keys=frozenset({"result_logs"}), close_policy=ClosePolicy.CANCEL)
+            holder = w._submit_background(spec, lambda context: release.wait(5))
+            self.assertIsNotNone(holder)
+            try:
+                select_entry(w, first)
+                wait_until(lambda: w._dashboard_snapshot is not None
+                           and w._dashboard_snapshot.fingerprint.normalized_path == first.key)
+                self.assertIn(holder, w._background_bindings)
+            finally:
+                release.set()
+
+    def test_automatic_analysis_respects_shutdown_countdown(self):
+        with overview_window(populate=False) as w:
+            d = prepare(w)
+            entry = d.latest
+            timing = w._queue_timing
+            timing.reason, timing.end = "已完成", 10
+            # A timer with no shutdown callback represents the active countdown.
+            w.shutdown_timer = QTimer(w)
+            w.shutdown_timer.start(60_000)
+            try:
+                d.ended(timing)
+                wait_until(lambda: d._waiting_reason == "关机倒计时正在运行")
+                self.assertEqual(entry.result.state, "pending")
+                self.assertIsNone(d.job)
+                self.assertTrue(d.panel.action.isHidden())
+            finally:
+                w.shutdown_timer.stop()
+            wait_until(lambda: entry.result.state == "done")
+
+    def test_close_discards_unstarted_automatic_analysis(self):
+        with overview_window(populate=False) as w:
+            d = prepare(w)
+            entry = d.latest
+            timing = w._queue_timing
+            timing.reason, timing.end = "已完成", 10
+            settle(w)
+            owned = SimpleNamespace(running=True)
+            with patch.object(w.controller.engine, "current", owned):
+                d.ended(timing)
+                wait_until(lambda: d._waiting_reason == "下载引擎尚未退出")
+            self.assertTrue(w.close())
+            self.assertTrue(d.closed)
+            self.assertFalse(d._automatic_entries)
+            self.assertEqual(entry.result.state, "pending")
             self.assertIsNone(d.job)
-            prepare(w,2)
-            second=d.latest
-            self.assertNotEqual(first.key,second.key)
-            self.assertEqual(first.name,second.name)
-            d.pin=first.key
-            d.select()
-            self.assertIn("第 2 个模板",d.panel.title.text())
-            self.assertTrue(d.panel.action.isHidden())
-            w.queue_active=False
-            d.poll()
-            d.panel.action.click()
-            wait_until(lambda:first.result.state=="done")
-            self.assertEqual(second.result.state,"pending")
-            d.panel.toggle.click()
-            d.pin=second.key
-            d.select()
-            self.assertFalse(d.panel.toggle.isChecked())
-            self.assertIs(d.selected,second)
-            self.assertFalse(w._queue_start_waiting_for_log_stats)
+
+    def test_new_queue_discards_pending_and_late_automatic_results(self):
+        release = Event()
+        def analyse(source, context):
+            release.wait(5)
+            return Diagnosis("done", recovered=99)
+        with overview_window(populate=False) as w, patch(
+                "douk_manager.ui.pages.diagnostic_session.diagnose", analyse):
+            try:
+                d = prepare(w)
+                first = d.latest
+                prepare(w, 2)
+                second = d.latest
+                old_timing = w._queue_timing
+                old_timing.reason, old_timing.end = "已完成", 10
+                d.ended(old_timing)
+                wait_until(lambda: d.job is not None)
+                reading = d.job[1]
+                self.assertIs(d.job[0], first)
+                self.assertEqual(second.result.state, "pending")
+                prepare(w, 1, summarize=False)
+                self.assertTrue(reading.cancel.is_set())
+                self.assertFalse(d._automatic_entries)
+                release.set()
+                wait_until(lambda: d.job is None)
+                d.ended(old_timing)
+                self.assertFalse(d.entries)
+                self.assertNotEqual(first.result.recovered, 99)
+                self.assertEqual(second.result.state, "pending")
+            finally:
+                release.set()
+
+    def test_manual_request_runs_before_remaining_automatic_templates(self):
+        release = Event()
+        def analyse(source, context):
+            release.wait(5)
+            return Diagnosis("done")
+        with overview_window(populate=False) as w, patch(
+                "douk_manager.ui.pages.diagnostic_session.diagnose", analyse):
+            try:
+                d = prepare(w)
+                first = d.latest
+                prepare(w, 2)
+                second = d.latest
+                prepare(w, 3)
+                third = d.latest
+                timing = w._queue_timing
+                timing.reason, timing.end = "已完成", 10
+                with patch.object(d, "start", wraps=d.start) as started:
+                    d.ended(timing)
+                    wait_until(lambda: d.job is not None)
+                    self.assertIs(d.job[0], first)
+                    select_entry(w, third)
+                    d.panel.action.click()
+                    self.assertIs(d._manual_entry, third)
+                    release.set()
+                    wait_until(lambda: second.result.state == "done")
+                    self.assertEqual([call.args[0].number for call in started.call_args_list], [1, 3, 2])
+                    self.assertEqual([call.kwargs.get("automatic", False) for call in started.call_args_list],
+                                     [True, False, True])
+            finally:
+                release.set()
 
     def test_cancel_late_result_and_close(self):
         release=Event()
@@ -157,20 +389,20 @@ class SessionTests(unittest.TestCase):
             self.assertTrue(first.cancel.is_set())
             self.assertEqual(entry.result.state,"cancelled")
             d.panel.action.click()
-            second=d.job[1]
-            w.queue_active=True
+            self.assertIs(d.job[1], first)
+            self.assertIs(d._manual_entry, entry)
+            release.set()
+            self.assertTrue(first.finished.wait(2))
+            release.clear()
             d.poll()
-            self.assertTrue(second.cancel.is_set())
-            self.assertEqual(entry.result.state,"pending")
-            w.queue_active=False
-            d.start(entry)
-            third=d.job[1]
+            second = d.job[1]
+            self.assertIsNot(second, first)
+            settle(w)
             w.close()
             self.assertTrue(d.closed)
-            self.assertTrue(third.cancel.is_set())
+            self.assertTrue(second.cancel.is_set())
             release.set()
-            for job in (first,second,third):
-                self.assertTrue(job.finished.wait(2))
+            self.assertTrue(second.finished.wait(2))
             d.poll()
             self.assertNotEqual(entry.result.recovered,123)
 
