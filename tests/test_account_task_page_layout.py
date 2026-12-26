@@ -14,6 +14,27 @@ from tests.test_phase3_dark_color_scope import contrast
 
 
 class AccountTaskPageLayoutTests(unittest.TestCase):
+    def test_invalid_task_date_is_bold_red_until_edited_in_both_themes(self):
+        with overview_window(populate=False) as window:
+            window.navigate_to_page_label('账号任务')
+            mode = window.task_earliest_mode
+            mode.setCurrentIndex(mode.findData('custom'))
+            field = window.task_earliest_value
+            field.setText('2026-11-16')
+            window._preview_task()
+            hint = window.task_date_error
+            for theme in (ThemeMode.LIGHT, ThemeMode.DARK):
+                window._modern_theme.set_mode(theme)
+                QApplication.processEvents()
+                self.assertTrue(hint.isVisible())
+                self.assertIn('2026/11/16', hint.text())
+                self.assertTrue(hint.font().bold())
+                color = hint.palette().color(QPalette.ColorRole.WindowText)
+                self.assertGreater(color.red(), max(color.green(), color.blue()))
+                self.assertGreaterEqual(contrast(color.name(), window._modern_theme.palette.surface), 4.5)
+            field.setText('2026/11/16')
+            self.assertTrue(hint.isHidden())
+
     def test_real_owner_hint_and_impact_fit_content_and_status_text_has_theme_contrast(self):
         with master_fixture() as (_paths, service):
             p = service.preview_master_earliest('A1-A5,A8-A90', EarliestRule.from_text('7'))

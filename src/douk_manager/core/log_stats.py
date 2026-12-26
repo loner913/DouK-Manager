@@ -300,28 +300,12 @@ class LogStatsLeakError(RuntimeError):
         self.check = check
 
 
-def analyse_segments(
-    segments: tuple[NativeLogSegment, ...],
-    *,
-    context=None,
-    max_lines: int = 5_000_000,
-    max_bytes: int = 512 * 1024 * 1024,
-) -> LogStats:
-    levels: Counter[str] = Counter()
-    http_codes: Counter[str] = Counter()
-    abnormal_codes: Counter[str] = Counter()
-    endpoints: Counter[str] = Counter()
-    presence: Counter[str] = Counter()
-    keywords: Counter[str] = Counter()
-    minutes: set[str] = set()
-    lines = 0
-    bytes_analysed = 0
-    request_lines = 0
-    first_ts: str | None = None
-    last_ts: str | None = None
+def _scan_segments(segments, consume, *, context=None, max_lines=5_000_000,
+                   max_bytes=512 * 1024 * 1024):
+    """Visit complete lines inside owned slices. Do not retain or log their contents."""
+    lines = bytes_analysed = 0
     truncated = False
     truncate_reason = ""
-
     _raise_if_cancelled(context)
     for segment in segments:
         try:
@@ -404,23 +388,7 @@ def analyse_segments(
                         raise LogStatsReadError("原生日志包含无法解码的 UTF-8 编码。")
                     if len(line.encode("utf-8")) > _MAX_BUFFERED_LINE_SIZE:
                         raise LogStatsReadError("原生日志单行长度超过解析上限。")
-                    (
-                        first_ts,
-                        last_ts,
-                        request_line,
-                    ) = _accumulate_line(
-                        line,
-                        levels=levels,
-                        http_codes=http_codes,
-                        abnormal_codes=abnormal_codes,
-                        endpoints=endpoints,
-                        presence=presence,
-                        keywords=keywords,
-                        minutes=minutes,
-                        first_ts=first_ts,
-                        last_ts=last_ts,
-                    )
-                    request_lines += int(request_line)
+                    consume(line)
                     lines += 1
                     if lines % _CANCEL_LINE_INTERVAL == 0:
                         _raise_if_cancelled(context)
@@ -440,6 +408,50 @@ def analyse_segments(
             break
 
     _raise_if_cancelled(context)
+    return lines, bytes_analysed, truncated, truncate_reason
+
+
+def analyse_segments(
+    segments: tuple[NativeLogSegment, ...],
+    *,
+    context=None,
+    max_lines: int = 5_000_000,
+    max_bytes: int = 512 * 1024 * 1024,
+) -> LogStats:
+    levels: Counter[str] = Counter()
+    http_codes: Counter[str] = Counter()
+    abnormal_codes: Counter[str] = Counter()
+    endpoints: Counter[str] = Counter()
+    presence: Counter[str] = Counter()
+    keywords: Counter[str] = Counter()
+    minutes: set[str] = set()
+    request_lines = 0
+    first_ts: str | None = None
+    last_ts: str | None = None
+
+    def accumulate(line):
+        nonlocal first_ts, last_ts, request_lines
+        (
+            first_ts,
+            last_ts,
+            request_line,
+        ) = _accumulate_line(
+            line,
+            levels=levels,
+            http_codes=http_codes,
+            abnormal_codes=abnormal_codes,
+            endpoints=endpoints,
+            presence=presence,
+            keywords=keywords,
+            minutes=minutes,
+            first_ts=first_ts,
+            last_ts=last_ts,
+        )
+        request_lines += int(request_line)
+
+    lines, bytes_analysed, truncated, truncate_reason = _scan_segments(
+        segments, accumulate, context=context, max_lines=max_lines, max_bytes=max_bytes
+    )
     failures = FailureStats(
         resp_code_abnormal=keywords.get("resp_code_abnormal", 0),
         download_interrupted=keywords.get("download_interrupted", 0),

@@ -28,6 +28,7 @@ from douk_manager.core.download_summary import (
     parse_download_summary,
     snapshot_native_logs,
 )
+from douk_manager.core.task_dates import TaskDateError, validate_active
 from douk_manager.core.json_store import read_json, write_json_atomic
 from douk_manager.core.download_progress import DownloadProgressSnapshot, ProgressSampler
 from douk_manager.core.locks import critical_section
@@ -86,6 +87,7 @@ class EngineRun:
     interruption_detected: bool = False
     resume_snapshot_id: str | None = None
     resume_run_id: str | None = None
+    started_tick: float | None = None
     _summary_lock: Lock = field(
         default_factory=Lock, init=False, repr=False, compare=False
     )
@@ -349,6 +351,10 @@ class EngineService:
                     raise EngineError(f"Engine is missing: {self.paths.engine_exe}")
                 if resume_service is not None:
                     configuration, options = resume_service.resume_inputs_locked(read_json(self.paths.master_settings))
+                    try:
+                        validate_active(configuration, "续跑")
+                    except TaskDateError as exc:
+                        raise EngineError(str(exc)) from exc
                     batch_accounts = options.get("batch_accounts", self.config.batch_accounts)
                     rest_seconds = options.get("rest_seconds", self.config.rest_seconds)
                     ctx = resume_service.context
@@ -365,7 +371,8 @@ class EngineService:
                     )
                 try:
                     planned_accounts = freeze_planned_accounts(active)
-                except SummaryInputError as exc:
+                    validate_active(active, display_template)
+                except (SummaryInputError, TaskDateError) as exc:
                     raise EngineError(str(exc)) from exc
                 native_log_dir = self.paths.volume / "Log"
                 native_log_snapshot = snapshot_native_logs(native_log_dir)
@@ -434,6 +441,7 @@ class EngineService:
                     started_at = datetime.now()
                     # Retain ownership before subsequent logging/event IO can fail.
                     self.current = EngineRun(process=process, started_at=started_at, task_log=task_log,
+                        started_tick=time.monotonic(),
                         planned_accounts=planned_accounts, native_log_snapshot=native_log_snapshot,
                         native_log_dir=native_log_dir, mode=ENGINE_MODE_BATCH,
                         pause_after_exit=pause_after_exit, task_template=display_template,

@@ -426,7 +426,7 @@ class MainWindowBackgroundBindingTests(unittest.TestCase):
         removed.assert_called_once_with()
         window._apply_action_gate.assert_called_once_with()
 
-    def test_settled_parent_admits_eight_resource_runtime_refresh_before_removal(
+    def test_settled_parent_admits_runtime_refresh_before_removal(
         self,
     ) -> None:
         app = QCoreApplication.instance() or QCoreApplication([])
@@ -438,8 +438,6 @@ class MainWindowBackgroundBindingTests(unittest.TestCase):
                 "engine_files",
                 "volume",
                 "settings",
-                "video_tree",
-                "index",
                 "collector_data",
             }
         )
@@ -686,8 +684,6 @@ class ReadOnlyEntryCoordinatorContractTests(unittest.TestCase):
             "engine_files",
             "volume",
             "settings",
-            "video_tree",
-            "index",
             "collector_data",
         }
     )
@@ -886,7 +882,7 @@ class ReadOnlyEntryCoordinatorContractTests(unittest.TestCase):
                     ):
                         button.setEnabled.assert_not_called()
 
-    def test_runtime_diagnostic_state_gate_and_exact_eight_resource_conflicts(
+    def test_runtime_diagnostic_state_gate_and_exact_six_resource_conflicts(
         self,
     ) -> None:
         for state in (StartupState.READY, StartupState.DEGRADED_READ_ONLY):
@@ -954,20 +950,20 @@ class ReadOnlyEntryCoordinatorContractTests(unittest.TestCase):
                     coordinator._validate_start(spec)
 
         coordinator = BackgroundTaskCoordinator()
-        coordinator._records["result-reader"] = TaskRecord(
-            task_id="result-reader",
-            spec=TaskSpec(
-                task_type="result-reader",
-                display_name="result reader",
-                resource_keys=frozenset({"result_logs"}),
-                deduplicate_key="result-reader",
-            ),
-            generation=1,
-            token=CancellationToken(),
-            thread=None,
-            worker=None,
-            state=TaskState.RUNNING,
-        )
+        for resource in ("result_logs", "video_tree", "index"):
+            coordinator._records[resource] = TaskRecord(
+                task_id=resource,
+                spec=TaskSpec(
+                    task_type=f"{resource}_writer",
+                    display_name=f"{resource} writer",
+                    resource_keys=frozenset({resource}),
+                ),
+                generation=1,
+                token=CancellationToken(),
+                thread=None,
+                worker=None,
+                state=TaskState.RUNNING,
+            )
         coordinator._validate_start(spec)
 
     def test_result_private_and_screenshot_resource_conflicts_are_symmetric(

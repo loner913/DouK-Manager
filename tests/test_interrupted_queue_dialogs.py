@@ -359,6 +359,7 @@ class ResumeDateDialogTests(C2Fixture):
     def test_date_original_is_collapsed_and_current_source_emits_exact_closed_identity(self):
         self.assertFalse(self.dialog.date_toggle.isChecked())
         tid = self.view.plan.templates[0].template_id
+        self.assertIn("2020/01/01 至", self.dialog.date_cards[tid]["impact"].text())
         for row in self.master["accounts_urls"]: row.update(earliest="2026/10/01", latest="")
         calls = []; self.dialog.date_preview_requested.connect(lambda *args: calls.append(args))
         self.dialog.date_cards[tid]["source"].setCurrentIndex(1)
@@ -366,6 +367,7 @@ class ResumeDateDialogTests(C2Fixture):
         self.assertEqual(calls[-1][0], self.snapshot.snapshot_id)
         self.assertEqual(calls[-1][4], {tid: dict(source="current")})
         fresh = self.apply_request(calls[-1])
+        self.assertIn("2026/10/01 至", self.dialog.date_cards[tid]["impact"].text())
         for number in fresh.plan.templates[0].numbers:
             self.assertEqual(fresh.plan.templates[0].configuration()["accounts_urls"][number - 1]["earliest"], "2026/10/01")
         self.assertTrue(self.dialog.confirm_button.isEnabled())

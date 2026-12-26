@@ -9,6 +9,7 @@ from .interrupted_queue import (
     identifier, parse_json, require,
 )
 from .resume_dates import normalize_date_rules, apply_template_dates
+from .task_dates import date_groups
 
 
 @dataclass(frozen=True)
@@ -231,6 +232,9 @@ def validate_confirmation(confirmed: ConfirmedResumePlan, snapshot: QueueSnapsho
                                 run_option_overrides=parse_json(plan.run_option_overrides_json),
                                 date_rules=parse_json(plan.date_rules_json))
     require(rebuilt.fingerprint == plan.fingerprint, "PLAN_CHANGED")
+    for template in rebuilt.templates:
+        date_groups(template.configuration()["accounts_urls"], template.numbers,
+                    source=f"续跑模板 {template.ordinal}")
 
 
 def confirm_resume_plan(plan: ResumePlan, snapshot: QueueSnapshot, master: dict, *, confirmation_id: str,

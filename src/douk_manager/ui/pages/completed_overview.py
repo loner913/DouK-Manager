@@ -27,6 +27,9 @@ class CompletedOverviewPage(ModernOverviewPage):
         self._completed = None
         self._initial_refresh_requested = False
         self._summary_waiting = set()
+        self._refresh_pending = False
+        self._refresh_scheduled = False
+        self._refresh_revision = 0
         self._summary_failed = False
         self._attention_page = 0
         self._all_attention_rows = ()
@@ -112,7 +115,12 @@ class CompletedOverviewPage(ModernOverviewPage):
     def _summary_removed(self, task_id):
         if task_id in self._summary_waiting:
             self._summary_waiting.remove(task_id)
-            QTimer.singleShot(0, self.request_real_dashboard_refresh)
+            self._refresh_revision += 1
+            self._refresh_pending = True
+        if self._refresh_pending and not self._refresh_scheduled:
+            self._refresh_scheduled = True
+            # Let result-page and dashboard continuations acquire their resources first.
+            QTimer.singleShot(0, self, self._try_refresh)
 
     def refresh_from_host(self):
         # The inherited 350ms timer mirrors status only; disk reads are event driven.
@@ -140,8 +148,35 @@ class CompletedOverviewPage(ModernOverviewPage):
         pass
 
     def request_real_dashboard_refresh(self):
-        if self._host.controller.startup_state is not StartupState.READY:
+        self._refresh_revision += 1
+        self._refresh_pending = True
+        self._try_refresh()
+
+    def _try_refresh(self):
+        self._refresh_scheduled = False
+        if not self._refresh_pending:
             return
+        if self._host.controller.startup_state is not StartupState.READY:
+            self._refresh_pending = False
+            return
+        if any("result_logs" in binding.spec.resource_keys
+               for binding in self._host._background_bindings.values()):
+            self.subtitle.setText(self._result_caption + " · 等待刷新，结果日志释放后自动更新")
+            return
+        self._refresh_pending = False
+        revision = self._refresh_revision
+        def current():
+            return (revision == self._refresh_revision
+                    and self._host.controller.startup_state is StartupState.READY)
+
+        def success(result):
+            if current():
+                self._apply_completed(result)
+
+        def failed(_):
+            if current():
+                self.subtitle.setText(self._result_caption + " · 刷新失败，请重试")
+
         self.subtitle.setText(self._result_caption + " · 正在刷新")
         service = self._host.controller.result_dashboard
         today = date.today()
@@ -150,8 +185,9 @@ class CompletedOverviewPage(ModernOverviewPage):
                      resource_keys=frozenset({"result_logs"}), deduplicate_key="completed_overview",
                      dynamic_cancellation=True, close_policy=ClosePolicy.CANCEL),
             lambda context: read_completed(service, today, context),
-            on_success=self._apply_completed,
-            on_failure=lambda _: self.subtitle.setText(self._result_caption + " · 刷新失败，请重试"),
+            on_success=success,
+            on_failure=failed,
+            on_cancelled=failed,
             generation_key="completed_overview",
         )
         if task_id is None:
@@ -239,6 +275,9 @@ class CompletedOverviewPage(ModernOverviewPage):
             f"{duration // 3600}小时 {(duration % 3600) // 60}分钟 {duration % 60}秒"
             if duration is not None else "未知")
         self.efficiency_fields["实际开始"].setText(self._count(snapshot.started_count))
+        if getattr(snapshot, "started_minimum", None):
+            self.efficiency_fields["实际开始"].setText(f"至少 {snapshot.started_minimum}")
+        self.efficiency_fields["实际开始"].setToolTip("\n".join(getattr(snapshot, "evidence_lines", ())))
         self.efficiency_fields["有新作品下载"].setText(self._count(snapshot.count_for(AccountStatus.DOWNLOADED)))
         self.throughput_note.setText("按任务总用时计算，含等待和暂停" if duration and duration > 0 else "时长不足，无法计算平均效率")
         self._set_composition_presentation(snapshot)

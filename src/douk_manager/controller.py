@@ -74,7 +74,14 @@ from douk_manager.core.result_dashboard import (
 )
 from douk_manager.integrations.collector import CollectorService, MigrationResult
 from douk_manager.integrations.indexer import IndexResult, IndexService
-from douk_manager.integrations.screenshots import ScreenshotPreview, ScreenshotResult, ScreenshotService
+from douk_manager.integrations.screenshots import (
+    ScreenshotArchiveIncomplete,
+    ScreenshotPreview,
+    ScreenshotResult,
+    ScreenshotService,
+    archive_counts,
+)
+from douk_manager.operation import OperationProgress
 from douk_manager.logging_setup import setup_logging
 from douk_manager.startup import (
     StartupSafetyResult,
@@ -88,6 +95,10 @@ if TYPE_CHECKING:
 
 class ControllerError(RuntimeError):
     pass
+
+
+class ScreenshotArchiveNeedsReview(ControllerError):
+    """The archive ran, but its result cannot be accepted as complete."""
 
 
 class ManagerController:
@@ -688,14 +699,19 @@ class ManagerController:
         self.logger.info("本次队列后续动作已保存：%s", allowed_values)
         return True
 
-    def preview_selection(self, expression: str):
-        return self.tasks.preview(expression)
+    def preview_selection(self, expression: str, rule=EarliestRule.keep()):
+        return self.tasks.preview(expression, rule)
+
+    def preview_batch_dates(self, start, end, size, rule):
+        self.require_operational_ready("预览批次日期")
+        return self.tasks.preview_batch_dates(start, end, size, rule)
 
     def preview_private_skip(
         self,
         expression: str,
         validity_days: int,
         *,
+        rule: EarliestRule | None = None,
         context: OperationContext | None = None,
     ):
         self._require_operational_ready_with_context(
@@ -717,9 +733,10 @@ class ManagerController:
             for decision in decisions
             if decision.category == "recent_private" and decision.row is not None
         )
-        return self.tasks.preview_with_private_filter(
-            expression, matches, validity_days, decisions
-        )
+        args = (expression, matches, validity_days, decisions)
+        if rule is None:
+            return self.tasks.preview_with_private_filter(*args)
+        return self.tasks.preview_with_private_filter(*args, rule=rule)
 
     def preview_master_earliest(self, expression: str, rule: EarliestRule) -> MasterEarliestPreview:
         self.require_operational_ready('预览主档earliest')
@@ -1086,11 +1103,12 @@ class ManagerController:
         self, run: EngineRun, exit_code: int | None, ended_at: datetime
     ) -> DownloadSummary:
         result = self.engine.summarize_finished_run(run, exit_code, ended_at)
+        started = getattr(result, "started_text", None)
         self.logger.info(
             "下载账号汇总完成：模板=%s；计划=%s；实际开始=%s；完整=%s；可靠=%s；任务日志=%s",
             run.task_template,
             result.planned_count,
-            result.started_count,
+            started if isinstance(started, str) else result.started_count,
             result.complete,
             result.reliable,
             run.task_log,
@@ -1389,24 +1407,29 @@ class ManagerController:
         self._require_operational_ready_with_context(
             "预检下载引擎更新包", context=context
         )
-        return self.engine_updates.preview(archive, context=context)
+        from douk_manager.core.engine_versions import compare_preview
+        service = self.engine_updates
+        return compare_preview(service, service.preview(archive, context=context), context)
 
     def apply_engine_update(
         self,
         archive: Path,
         *,
         context: OperationContext | None = None,
+        expected_archive: str | None = None,
     ) -> EngineUpdateResult:
         self.require_safe_write()
         if self.engine.external_running():
             raise ControllerError("下载引擎正在运行，禁止更新。")
         if self.collector.running or self.collector.health():
             raise ControllerError("账号采集服务运行时不能更新下载引擎。")
-        result = (
-            self.engine_updates.apply(archive)
-            if context is None
-            else self.engine_updates.apply(archive, context=context)
-        )
+        from douk_manager.core.engine_versions import remember_install
+        service = self.engine_updates
+        options = {} if expected_archive is None else {"expected_archive": expected_archive}
+        if context is not None:
+            options["context"] = context
+        result = service.apply(archive, **options)
+        remember_install(service, result)
         self.logger.info(
             "下载引擎安全更新完成：ZIP=%s；备份=%s；旧引擎=%s",
             result.archive,
@@ -1436,7 +1459,9 @@ class ManagerController:
             "预检下载引擎回退点",
             context=context,
         )
-        return self.engine_updates.preview_rollback(point_dir, context=context)
+        from douk_manager.core.engine_versions import compare_preview
+        service = self.engine_updates
+        return compare_preview(service, service.preview_rollback(point_dir, context=context), context)
 
     def measure_engine_rollback_usage(
         self,
@@ -1459,6 +1484,7 @@ class ManagerController:
         *,
         accept_unverified: bool = False,
         context: OperationContext | None = None,
+        expected_point: EngineRollbackPoint | None = None,
     ) -> EngineRollbackResult:
         self.require_safe_write()
         self._require_engine_change_processes_idle("回退")
@@ -1467,11 +1493,15 @@ class ManagerController:
         # Repeat immediately before the service takes its process lock. This
         # catches a process that appeared while the preflight checks ran.
         self._require_engine_change_processes_idle("回退")
-        result = self.engine_updates.apply_rollback(
+        from douk_manager.core.engine_versions import remember_install
+        service = self.engine_updates
+        result = service.apply_rollback(
             point_dir,
             accept_unverified=accept_unverified,
             context=context,
+            **({"expected_point": expected_point} if expected_point is not None else {}),
         )
+        remember_install(service, result)
         self.logger.info(
             "下载引擎回退完成：备份=%s；被换下引擎=%s；来源清单=%s；清单已核对=%s",
             result.backup_path,
@@ -1678,21 +1708,44 @@ class ManagerController:
                 key = (timing, service.context.current_template_id if timing == "batch" else None, action)
                 status = service.post_states().get(key)
                 if status in {"COMPLETED", "DISABLED"}:
+                    if context is not None and enabled:
+                        phase = "completed" if status == "COMPLETED" else "disabled"
+                        text = completed_text if status == "COMPLETED" else f"{label}未启用"
+                        context.report_progress(OperationProgress(f"queue_post:{action}:{phase}", text))
                     continue
                 if status in {"RUNNING", "FAILED", "UNCERTAIN"}:
                     raise ControllerError("POST_ACTION_REQUIRES_REVIEW")
                 service.post_event(timing, action, "RUNNING" if enabled else "DISABLED")
             if not enabled:
                 continue
+            phase, text = "completed", completed_text
             try:
                 if context is not None:
-                    from .operation import OperationProgress
                     context.report_progress(OperationProgress(f"queue_post:{action}:running", running_text))
                 kwargs = {"context": context}
                 if post_options is not None:
                     kwargs["post_options"] = post_options
-                result = execute(**kwargs)
-                messages.append(f"截图归档：{result.moved}张" if action == "screenshots" else result.display_summary(label))
+                try:
+                    result = execute(**kwargs)
+                except ScreenshotArchiveIncomplete as exc:
+                    raise ScreenshotArchiveNeedsReview(str(exc)) from exc
+                if action == "screenshots":
+                    archived, retained = archive_counts(result)
+                    planned = getattr(getattr(result, "preview", None), "movable", None)
+                    if (archived is None or retained is None or type(planned) is not int
+                            or archived + retained != planned):
+                        raise ScreenshotArchiveNeedsReview("截图归档结果不完整，请核对收件箱和归档目录。")
+                    if retained:
+                        raise ScreenshotArchiveNeedsReview(
+                            f"已归档 {archived} 张，{retained} 张已复制但源图未删除，请核对两处图片。"
+                        )
+                    if archived:
+                        messages.append(f"截图归档：{archived}张")
+                    else:
+                        phase, text = "empty", "无可归档截图"
+                        messages.append(text)
+                else:
+                    messages.append(result.display_summary(label))
                 if tracked:
                     service.post_event(timing, action, "COMPLETED")
             except Exception:
@@ -1703,6 +1756,5 @@ class ManagerController:
                         pass  # Durable RUNNING/incomplete append remains uncertain.
                 raise
             if context is not None:
-                from .operation import OperationProgress
-                context.report_progress(OperationProgress(f"queue_post:{action}:completed", completed_text))
+                context.report_progress(OperationProgress(f"queue_post:{action}:{phase}", text))
         return messages
