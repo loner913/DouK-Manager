@@ -1,4 +1,14 @@
-# DouK Manager v0.1.8 候选版
+# DouK Manager v0.1.8 正式版
+
+[下载 Windows X64 便携版](https://github.com/loner913/DouK-Manager/releases/tag/v0.1.8) · [校验便携包](README.md#便携包核对) · [首次使用](README.md#首次使用)
+
+本版采用 [构建 134](https://github.com/loner913/DouK-Manager/actions/runs/51952800677)，对应[源码提交 `d3bcd43`](https://github.com/loner913/DouK-Manager/commit/d3bcd43ab9f9232e52ff04d37757e784adb693ab)。请完整解压管理器便携包。实际下载需要单独安装 DouK-Downloader。
+
+## 升级与兼容性
+
+- 已有用户请先结束队列，退出管理器与下载器，备份管理器数据和引擎 `Volume`。新目录不会自动继承旧数据，请先确认路径和历史任务，再运行批量下载。
+- 旧版 PyInstaller 引擎选择 `main.exe`，数据目录为 `_internal/Volume`。5.8 cx_Freeze 引擎选择 `DouK-Downloader.exe`，数据目录为同级 `Volume`。首次登记 5.8 时使用对应引擎的原始 ZIP 和校验值。
+- 应用内引擎更新和回退只支持相同目录布局。更换布局前请单独准备引擎与数据。
 
 ## 账号与任务
 
