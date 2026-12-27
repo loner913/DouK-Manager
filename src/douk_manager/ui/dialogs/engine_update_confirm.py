@@ -9,10 +9,10 @@ from PySide6.QtWidgets import (
 )
 
 from douk_manager.config import EngineLayout
-from douk_manager.ui.icons import vector_icon
 from douk_manager.ui.theme.theme_manager import ThemeMode
 from douk_manager.ui.theme.tokens import LIGHT_THEME
 from douk_manager.ui_state import EngineUpdateDetailsPreference
+from .engine_comparison import add_heading, comparison_css, version_rows
 
 
 def _text(value: str, name: str, parent: QWidget) -> QLabel:
@@ -58,11 +58,7 @@ class EngineUpdateConfirmDialog(QDialog):
         header = QHBoxLayout()
         header.setContentsMargins(24, 20, 24, 20)
         header.setSpacing(12)
-        self._mark = _text("", "mark", panel)
-        self._mark.setFixedSize(36, 36)
-        self._mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        header.addWidget(self._mark)
-        header.addWidget(_text("更新下载引擎", "title", panel), 1)
+        self._mark = add_heading(header, panel)
         close = QPushButton("×", panel)
         close.setObjectName("close")
         close.setFixedSize(28, 28)
@@ -93,7 +89,7 @@ class EngineUpdateConfirmDialog(QDialog):
             f"更新包包含 {preview.file_count} 个文件 · 解压后 {preview.uncompressed_bytes / 1024 / 1024:.1f} MB",
             "muted", package,
         ))
-        body.addWidget(package)
+        comparison = version_rows(body, content, preview)
         layout = getattr(preview, "layout", EngineLayout.LEGACY_INTERNAL)
         sibling = getattr(layout, "value", layout) == EngineLayout.SIBLING_VOLUME.value
         exe_name = str(getattr(preview, "exe_name", None) or "main.exe")
@@ -121,23 +117,30 @@ class EngineUpdateConfirmDialog(QDialog):
         outcomes.setHorizontalSpacing(18)
         outcomes.setVerticalSpacing(14)
         for row, (key, value) in enumerate(outcome_rows):
-            outcomes.addWidget(_text(key, "key", content), row, 0)
-            outcomes.addWidget(_text(value, "outcome", content), row, 1)
+            caption = _text(key, "key", content)
+            detail = _text(value, "outcome", content)
+            if key in ("本次替换", "替换范围"):
+                caption.setProperty("importance", "replace")
+            if key == "本次替换":
+                detail.setProperty("importance", "replace")
+            if key == "保留数据":
+                caption.setProperty("importance", "keep")
+                detail.setProperty("importance", "keep")
+            outcomes.addWidget(caption, row, 0)
+            outcomes.addWidget(detail, row, 1)
         outcomes.setColumnStretch(1, 1)
-        body.addLayout(outcomes)
         volume = (
             "包内 Volume 将丢弃，不会覆盖当前正式数据。"
             if preview.contains_packaged_volume
             else "更新包不包含 Volume，当前正式数据保留。"
         )
-        body.addWidget(_text(volume, "notice", content))
-        body.addWidget(_text("恢复入口：设置 → 历史引擎回退", "muted", content))
         self.toggle = QPushButton("查看详情", content)
         self.toggle.setObjectName("toggle")
         self.toggle.setCheckable(True)
         self.toggle.setAutoDefault(False)
         body.addWidget(self.toggle, 0, Qt.AlignmentFlag.AlignLeft)
         self.warning = _text(preference.warning, "notice", content)
+        self.warning.setProperty("importance", "risk")
         self.warning.setVisible(bool(preference.warning))
         body.addWidget(self.warning)
 
@@ -146,6 +149,14 @@ class EngineUpdateConfirmDialog(QDialog):
         rows = QVBoxLayout(self.details)
         rows.setContentsMargins(16, 14, 16, 14)
         rows.setSpacing(9)
+        rows.addWidget(comparison)
+        rows.addWidget(package)
+        rows.addLayout(outcomes)
+        notice = _text(volume, "notice", self.details)
+        if not preview.contains_packaged_volume:
+            notice.setProperty("importance", "keep")
+        rows.addWidget(notice)
+        rows.addWidget(_text("恢复入口：设置 → 历史引擎回退", "muted", self.details))
         rows.addWidget(_text("更新包校验", "section", self.details))
         fields = QGridLayout()
         fields.setHorizontalSpacing(14)
@@ -157,6 +168,7 @@ class EngineUpdateConfirmDialog(QDialog):
         )):
             fields.addWidget(_text(key, "caption", self.details), row, 0)
             fields.addWidget(_text(value, "detailText", self.details), row, 1)
+        fields.setColumnMinimumWidth(0, 186)
         fields.setColumnStretch(1, 1)
         rows.addLayout(fields)
         rows.addWidget(_text("数据保护说明", "section", self.details))
@@ -174,7 +186,7 @@ class EngineUpdateConfirmDialog(QDialog):
         ))
         for title, path in (
             ("完整 Volume 备份 · 保留最近 2 份", paths.backups / "BeforeEngineUpdate"),
-            ("旧引擎回退点 · 永久保留", paths.updates / "EngineRollback"),
+            ("旧引擎回退点 · 与数据备份分开保留", paths.updates / "EngineRollback"),
         ):
             rows.addWidget(_text(title, "section", self.details))
             rows.addWidget(_text(str(path.resolve()), "path", self.details))
@@ -193,13 +205,13 @@ class EngineUpdateConfirmDialog(QDialog):
         actions.addStretch(1)
         self.no_button = QPushButton("不更新", footer)
         self.no_button.setObjectName("no")
-        self.no_button.setFixedSize(100, 40)
+        self.no_button.setFixedSize(110, 40)
         self.no_button.setAutoDefault(False)
         self.no_button.setDefault(True)
         self.no_button.clicked.connect(self.reject)
         self.yes_button = QPushButton("更新引擎", footer)
         self.yes_button.setObjectName("yes")
-        self.yes_button.setFixedSize(124, 40)
+        self.yes_button.setFixedSize(153, 40)
         self.yes_button.setAutoDefault(False)
         self.yes_button.clicked.connect(self._request_update)
         actions.addWidget(self.no_button)
@@ -224,13 +236,13 @@ class EngineUpdateConfirmDialog(QDialog):
 
     def _display_details(self, expanded: bool) -> None:
         self.details.setVisible(expanded)
-        self.toggle.setText("收起详情" if expanded else "查看详情")
+        self.toggle.setText("收起详情" if expanded else "核对完整摘要、替换范围与路径  ﹀")
         self.toggle.setAccessibleName("收起校验信息和完整备份路径" if expanded else "展开校验信息和完整备份路径")
         self._fit_to_owner()
 
     def _fit_to_owner(self) -> None:
-        width = min(720, max(1, self._owner.width() - 48))
-        requested_height = 840 if self.toggle.isChecked() else 449
+        width = min(1076, max(1, self._owner.width() - 48))
+        requested_height = 852 if self.toggle.isChecked() else 642
         height = min(requested_height, max(1, self._owner.height() - 80))
         self.setFixedSize(width, height)
         self.move(self._owner.mapToGlobal(self._owner.rect().center() - self.rect().center()))
@@ -257,7 +269,6 @@ class EngineUpdateConfirmDialog(QDialog):
         dark = self._theme is not None and self._theme.mode is ThemeMode.DARK
         fg = "#E5AD65" if dark else "#8A5A00"
         soft = "#2F281D" if dark else "#FFF6E6"
-        self._mark.setPixmap(vector_icon("refresh", color=fg, size=22).pixmap(22, 22))
         self.setStyleSheet(f'''
 QDialog#engineUpdateConfirmation {{ background:transparent; }}
 QFrame#panel {{ background:{p.surface};border:1px solid {p.border_strong};border-radius:16px; }}
@@ -282,4 +293,4 @@ QFrame#panel QPushButton#toggle {{ background:transparent;border:none;color:{p.p
 QFrame#panel QPushButton#no {{ background:{p.surface};color:{p.text_primary};min-height:36px;max-height:36px;border:2px solid {p.border_strong}; }}
 QFrame#panel QPushButton#no:focus {{ border-color:{p.primary}; }}
 QFrame#panel QPushButton#yes {{ background:#AD6400;color:#FFFFFF;min-height:38px;max-height:38px;border:1px solid #AD6400;font-weight:600; }}
-''')
+''' + comparison_css(dark))

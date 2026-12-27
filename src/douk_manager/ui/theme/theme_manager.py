@@ -1080,7 +1080,14 @@ QWidget[legacyRoot="true"] QLabel[queueText="notice"] {{ background: {warning_bg
 QWidget[legacyRoot="true"] QPushButton#queueApplyTemplate[legacyRole="tertiary"] {{ background: transparent; color: {p.primary_on_selected}; }}
 QWidget[legacyRoot="true"] QPushButton#queueApplyTemplate[legacyRole="tertiary"][queueActionActive="true"],
 QWidget[legacyRoot="true"] QPushButton#queueApplyTemplate[legacyRole="tertiary"][queueActionActive="true"]:disabled {{ background: {p.primary_selection}; border-color: {p.primary_selection}; color: white; }}
-QWidget[legacyRoot="true"] QPushButton[queueLink="true"] {{ background: transparent; color: {p.primary_on_selected}; border: none; padding: 0 8px; font-size: 12px; }}
+QWidget[legacyRoot="true"] QToolButton[queueDisclosure="true"] {{
+    color: {p.primary_on_selected}; background: transparent; border: 1px solid transparent;
+    border-radius: 6px; padding: 5px 8px; min-height: 22px; font-size: 13px; font-weight: 600;
+}}
+QWidget[legacyRoot="true"] QToolButton[queueDisclosure="true"]:hover {{ background: {selected}; }}
+QWidget[legacyRoot="true"] QToolButton[queueDisclosure="true"]:focus {{ border-color: {p.primary_on_selected}; }}
+QWidget[legacyRoot="true"] QLabel[queueText="clock"] {{ background: transparent; border: none; }}
+QWidget[legacyRoot="true"] QFrame[queuePostBand="true"] {{ border-top: 1px solid {p.border}; }}
 QWidget[legacyRoot="true"] QFrame[queuePanel="true"] {{
     background: {subtle}; border: 1px solid {p.border}; border-radius: 8px;
 }}
@@ -1193,6 +1200,7 @@ QWidget[legacyRoot="true"] QPushButton#modernMasterPersist[legacyRole="protected
 QWidget[legacyRoot="true"] QPushButton#modernMasterPersist:disabled {{ color: {p.text_muted}; background: {subtle}; border-color: {p.border}; }}
 QWidget[legacyRoot="true"] QLabel#taskQuickNameHint,
 QWidget[legacyRoot="true"] QLabel#masterEarliestHelp {{ color: {p.text_secondary}; font-size: 13px; }}
+QWidget[legacyRoot="true"] QLabel#taskDateError {{ color: {overview_danger_fg}; font-weight: 700; }}
 QWidget[legacyRoot="true"] QLabel#masterEarliestSummary {{ font-size: 14px; padding: 4px 0; }}
 QWidget[legacyRoot="true"] QLabel#masterEarliestSummary[masterEarliestTone="danger"] {{ color: {overview_danger_fg}; }}
 QWidget[legacyRoot="true"] QLabel#masterEarliestSummary[masterEarliestTone="success"] {{ color: {overview_success_fg}; }}
@@ -1314,7 +1322,9 @@ QWidget[legacyRoot="true"] QFrame[sessionLogSurface="true"] QLabel {{ color: {p.
 QWidget[legacyRoot="true"] QFrame[sessionLogSurface="true"] QLabel[sessionLogText="strong"] {{ color: {p.text_primary}; font-size: 14px; font-weight: 600; }}
 QWidget[legacyRoot="true"] QFrame[sessionLogSurface="true"] QLabel[sessionLogText="meta"] {{ font-size: 12px; }}
 QWidget[legacyRoot="true"] QFrame[sessionLogSurface="true"] QLabel[sessionLogText="path"] {{ padding: 8px 16px; font-size: 12px; }}
+QWidget[legacyRoot="true"] QFrame#queueLogPanel QLabel[sessionLogText="badge"],
 QWidget[legacyRoot="true"] QFrame[sessionLogSurface="true"] QLabel[sessionLogText="badge"] {{ color: {overview_success_fg}; background: {success_bg}; border-radius: 5px; padding: 3px 8px; font-size: 12px; }}
+QWidget[legacyRoot="true"] QFrame#queueLogPanel QLabel[sessionLogText="badge"][sessionLogTone="danger"],
 QWidget[legacyRoot="true"] QFrame[sessionLogSurface="true"] QLabel[sessionLogText="badge"][sessionLogTone="danger"] {{ color: {overview_danger_fg}; background: {danger_bg}; }}
 QWidget[legacyRoot="true"] QFrame[sessionLogSurface="true"] QLabel[sessionLogText="notice"] {{ padding: 0; background: transparent; border: none; }}
 QWidget[legacyRoot="true"] QFrame[sessionLogSurface="true"] QLabel[sessionLogText="notice"][sessionLogTone="info"] {{ color: {p.primary_on_selected}; background: {selected}; }}
@@ -1381,6 +1391,7 @@ QWidget[downloadResultsPage="true"] QFrame#downloadResultDetail QToolButton:focu
 
 def _settings_engine_stylesheet(p) -> str:
     """Only the settings engine-fold surfaces added by this page."""
+    from ..engine_style import LIGHT, DARK, maintenance_css
     dark = p.surface.upper() != "#FFFFFF"
     blue = "#78B9FF" if dark else p.primary_solid
     soft = "#173457" if dark else "#EAF2FF"
@@ -1407,6 +1418,12 @@ def _settings_engine_stylesheet(p) -> str:
 {r} QLabel[settingsEngineText="section"] {{ font-size: 20px; font-weight: 700; }}
 {r} QLabel[settingsEngineText="strong"] {{ font-size: 13px; font-weight: 600; }}
 {r} QLabel[settingsEngineText="meta"] {{ color: {p.text_secondary}; font-size: 13px; }}
+{r} QFrame#engineVersionCard {{ background: {p.surface}; border: 1px solid {p.border}; border-radius: 12px; }}
+{r} QLabel[settingsEngineText="summary"] {{ background: {p.surface_alt}; color: {p.text_secondary}; border-radius: 7px; padding: 9px 12px; }}
+{r} QLabel[verification] {{ background: {soft}; color: {blue}; border-radius: 10px; padding: 5px 12px; }}
+{r} QLabel[verification="已核验"] {{ background: {notice_success_bg}; color: {notice_success}; }}
+{r} QLabel[verification="文件有变化"] {{ background: {notice_danger_bg}; color: {notice_danger}; }}
+{r} QLabel[verification="来源未知"] {{ background: {notice_warning_bg}; color: {notice_warning}; }}
 {r} QLabel[settingsEngineText="hint"] {{ color: {p.text_secondary}; border: 1px solid {p.border}; border-radius: 6px; padding: 0; font-size: 13px; }}
 {r} QFrame#settingsEngineBoundary {{ background: {p.surface_alt}; border: 1px solid {p.border}; border-radius: 8px; }}
 {r} QTableWidget#engineRollbackTable[settingsEngineRollbackTable="true"] {{ selection-background-color: {selected}; selection-color: {p.text_primary}; }}
@@ -1424,4 +1441,4 @@ def _settings_engine_stylesheet(p) -> str:
 {r} QFrame#settingsResultNotice[settingsNoticeTone="danger"] QLabel, {r} QFrame#settingsResultNotice[settingsNoticeTone="danger"] QWidget {{ color: {notice_danger}; }}
 {r} QFrame#settingsResultNotice[settingsNoticeTone="warning"] QLabel, {r} QFrame#settingsResultNotice[settingsNoticeTone="warning"] QWidget {{ color: {notice_warning}; }}
 {r} QFrame#settingsResultNotice[settingsNoticeTone="success"] QLabel, {r} QFrame#settingsResultNotice[settingsNoticeTone="success"] QWidget {{ color: {notice_success}; }}
-"""
+""" + maintenance_css(DARK if dark else LIGHT)

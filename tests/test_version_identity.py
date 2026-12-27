@@ -8,7 +8,7 @@ from douk_manager import __version__
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_VERSION = "0.1.7"
+EXPECTED_VERSION = "0.1.8"
 
 
 class VersionIdentityTests(unittest.TestCase):

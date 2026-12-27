@@ -71,7 +71,7 @@ class AccountProgressWidgetTests(unittest.TestCase):
                    ("warning",DownloadProgressSnapshot(200,completed=49,logged_total=200,current=50,last_activity=35)),
                    ("danger",replace(normal,completed=4,current=5,interrupted=True)),
                    ("warning",replace(normal,logged_total=20))]
-        titles=("累计文件数","当前作品","最近日志活动","总数核对")
+        titles=("本模板已记录成功文件","最近作品记录","下载引擎日志","总数核对")
         try:
             owner.resize(980,1000);owner.show();self.app.processEvents()
             for mode in (ThemeMode.LIGHT,ThemeMode.DARK):
@@ -108,7 +108,7 @@ class AccountProgressWidgetTests(unittest.TestCase):
 
         helper = ModernFeatureReflowTests()
         helper.app = self.app
-        normal = DownloadProgressSnapshot(10, 2, 10, 3, 24, '视频', 12, time.monotonic() - 2)
+        normal = DownloadProgressSnapshot(10, 2, 10, 3, 24, '视频', '文件下载成功', time.monotonic() - 2)
         cases = [
             ('running', normal),
             ('waiting', DownloadProgressSnapshot(10)),
@@ -116,7 +116,7 @@ class AccountProgressWidgetTests(unittest.TestCase):
             ('finished', replace(normal, completed=10, terminal_count=10)),
             ('partial', replace(normal, completed=7, terminal_count=7)),
             ('interrupted', replace(normal, completed=4, current=5, interrupted=True)),
-            ('quiet', DownloadProgressSnapshot(200, 49, 200, 50, 905, '视频', 18, time.monotonic() - 65)),
+            ('quiet', DownloadProgressSnapshot(200, 49, 200, 50, 905, '视频', '文件下载成功', time.monotonic() - 65)),
             ('unavailable', replace(normal, unavailable=True)),
             ('mismatch', replace(normal, logged_total=20)),
             ('finished_again', replace(normal, completed=10, terminal_count=10)),

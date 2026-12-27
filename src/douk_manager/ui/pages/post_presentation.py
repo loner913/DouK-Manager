@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from douk_manager.integrations.screenshots import archive_counts
+
 SCREENSHOT_ROWS = (
     "识别账号目录（个）", "识别截图（张）", "可归档截图（张）",
     "缺少账号目录（张）", "目标已有同名图片（张）", "忽略非规范目录（个）",
@@ -18,24 +20,6 @@ def preview_values(value):
     if not all(type(n) is int and n >= 0 for n in values):
         return None
     return values
-
-
-def archive_counts(value):
-    messages = getattr(value, "messages", None)
-    total = getattr(value, "moved", None)
-    if not isinstance(messages, (tuple, list)) or type(total) is not int or total < 0 or total != len(messages):
-        return None, None
-    archived = retained = 0
-    for message in messages:
-        if not isinstance(message, str):
-            return None, None
-        if message.startswith("已归档："):
-            archived += 1
-        elif message.startswith("已复制但源图删除失败，两处均保留："):
-            retained += 1
-        else:
-            return None, None
-    return archived, retained
 
 
 def index_summary(value):

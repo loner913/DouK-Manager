@@ -101,6 +101,7 @@ class EngineRollbackPreview:
     # cx_Freeze only: current entries a rollback moves out / point entries it moves in.
     replace_entries: tuple[str, ...] = ()
     restore_entries: tuple[str, ...] = ()
+    comparison: object | None = None
 
 
 @dataclass(frozen=True)
@@ -176,6 +177,7 @@ class EnginePackagePreview:
     layout: EngineLayout = EngineLayout.LEGACY_INTERNAL
     exe_name: str = LEGACY_ENGINE_EXE_NAME
     program_entries: tuple[str, ...] = (LEGACY_ENGINE_EXE_NAME, "_internal")
+    comparison: object | None = None
 
 
 @dataclass(frozen=True)
@@ -238,7 +240,7 @@ class EngineUpdateService:
         }
     )
     # Preview fields that describe the layout; kept out of the legacy audit dict.
-    _PREVIEW_AUDIT_EXTRAS = frozenset({"layout", "exe_name", "program_entries"})
+    _PREVIEW_AUDIT_EXTRAS = frozenset({"layout", "exe_name", "program_entries", "comparison"})
 
     _ROLLBACK_ROOTS = (
         ("EngineRollback", RollbackOrigin.ROLLBACK, "update-manifest.json"),
@@ -345,10 +347,13 @@ class EngineUpdateService:
         archive: Path,
         *,
         context: OperationContext | None = None,
+        expected_archive: str | None = None,
     ) -> EngineUpdateResult:
         if context is not None:
             context.raise_if_cancelled()
         analysis = self._analyse(archive, context=context)
+        if expected_archive is not None and analysis.preview.archive_sha256 != expected_archive:
+            raise EngineUpdateError("更新包在确认后发生变化，请重新预检。")
         if analysis.layout is not self.paths.engine_layout:
             raise EngineUpdateError(
                 "更新包布局与当前下载引擎布局不一致"
@@ -651,6 +656,7 @@ class EngineUpdateService:
         *,
         accept_unverified: bool = False,
         context: OperationContext | None = None,
+        expected_point: EngineRollbackPoint | None = None,
     ) -> EngineRollbackResult:
         """Replace only engine program files and preserve the live Volume."""
 
@@ -658,6 +664,8 @@ class EngineUpdateService:
         with critical_section(self.paths.lock_file):
             self._raise_if_cancelled(context)
             preview = self.preview_rollback(point_dir, context=context)
+            if expected_point is not None and preview.point != expected_point:
+                raise EngineUpdateError("回退点在确认后发生变化，请重新预检。")
             decision = rollback_can_apply(preview.point)
             if decision.gate is RollbackApplyGate.REJECTED:
                 raise EngineUpdateError(decision.reason)
@@ -853,14 +861,19 @@ class EngineUpdateService:
         return result
 
     def _program_fingerprint(
-        self, path: Path, *, context: OperationContext | None = None
+        self, path: Path, *, context: OperationContext | None = None,
+        observed: Callable[[Path, int], None] | None = None,
     ) -> dict[str, Any]:
         """Describe an entire program entry, including empty directories."""
         self._raise_if_cancelled(context)
         try:
-            mode = self._ordinary_stat(path).st_mode
+            info = self._ordinary_stat(path)
+            mode = info.st_mode
             if stat.S_ISREG(mode):
-                return {"kind": "file", "sha256": self._sha256_file_with_context(path, context=context)}
+                digest = self._sha256_file_with_context(path, context=context)
+                if observed:
+                    observed(path, info.st_size)
+                return {"kind": "file", "sha256": digest}
             if not stat.S_ISDIR(mode):
                 raise EngineUpdateError(f"程序项不是普通文件或目录：{path}")
             files: dict[str, str] = {}
@@ -880,11 +893,14 @@ class EngineUpdateService:
                     directories.append(child.relative_to(path).as_posix())
                 for name in sorted(file_names):
                     child = base / name
-                    if not stat.S_ISREG(self._ordinary_stat(child).st_mode):
+                    child_info = self._ordinary_stat(child)
+                    if not stat.S_ISREG(child_info.st_mode):
                         raise EngineUpdateError(f"程序文件项无效：{child}")
                     files[child.relative_to(path).as_posix()] = self._sha256_file_with_context(
                         child, context=context
                     )
+                    if observed:
+                        observed(child, child_info.st_size)
             return {"kind": "directory", "directories": sorted(directories), "files": files}
         except TaskCancelled:
             raise
@@ -2009,7 +2025,7 @@ class EngineUpdateService:
 
     @staticmethod
     def _extract(analysis: _PackageAnalysis, destination: Path) -> None:
-        with zipfile.ZipFile(analysis.preview.archive) as handle:
+        with analysis.preview.archive.open("rb") as source_file, zipfile.ZipFile(source_file) as handle:
             for info, relative in analysis.members:
                 target = destination.joinpath(*relative.parts)
                 if info.is_dir():
@@ -2018,6 +2034,9 @@ class EngineUpdateService:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with handle.open(info) as source, target.open("xb") as output:
                     shutil.copyfileobj(source, output, 1024 * 1024)
+            source_file.seek(0)
+            if hashlib.file_digest(source_file, "sha256").hexdigest() != analysis.preview.archive_sha256:
+                raise EngineUpdateError("更新包在解压期间发生变化，请重新预检。")
 
     @staticmethod
     def _move_live_volume(source: Path, destination: Path) -> None:

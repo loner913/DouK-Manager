@@ -14,7 +14,7 @@ from douk_manager.ui.theme.tokens import LIGHT_THEME
 
 
 GROUP_LABELS = {
-    "recent_private": "近期明确私密 · 将跳过",
+    "recent_private": "近期有私密提示 · 将跳过",
     "recent_non_private": "近期明确非私密 · 纳入",
     "recent_uncertain": "近期不确定 · 纳入",
     "expired_private": "历史私密但已过期 · 纳入",

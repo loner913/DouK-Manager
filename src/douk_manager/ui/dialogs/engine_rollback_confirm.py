@@ -13,6 +13,7 @@ from douk_manager.config import EngineLayout
 from douk_manager.ui.icons import vector_icon
 from douk_manager.ui.theme.theme_manager import ThemeMode
 from douk_manager.ui.theme.tokens import LIGHT_THEME
+from .engine_comparison import add_heading, comparison_css, version_rows
 
 
 def _label(text, name, parent):
@@ -33,7 +34,7 @@ class EngineRollbackConfirmDialog(QDialog):
         self.unverified = unverified
         self.rollback_requested = False
         self.setObjectName("engineRollbackUnverifiedConfirmation" if unverified else "engineRollbackConfirmation")
-        title_text = "确认回退（无清单 · 不建议）" if unverified else "回退下载引擎"
+        title_text = "确认回退（无清单 · 不建议）" if unverified else "确认回退下载引擎"
         self.setWindowTitle(title_text)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setModal(True)
@@ -57,14 +58,17 @@ class EngineRollbackConfirmDialog(QDialog):
         header = QHBoxLayout()
         header.setContentsMargins(24, 20, 24, 18)
         header.setSpacing(12)
-        self._mark = _label("", "rollbackMark", panel)
-        self._mark.setFixedSize(36, 36)
-        self._mark.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self._mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        header.addWidget(self._mark)
-        title = _label(title_text, "rollbackTitle", panel)
-        title.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
-        header.addWidget(title, 1)
+        if unverified:
+            self._mark = _label("", "rollbackMark", panel)
+            self._mark.setFixedSize(36, 36)
+            self._mark.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            self._mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            header.addWidget(self._mark)
+            title = _label(title_text, "rollbackTitle", panel)
+            title.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+            header.addWidget(title, 1)
+        else:
+            self._mark = add_heading(header, panel, rollback=True)
         close = QPushButton("×", panel)
         close.setObjectName("rollbackClose")
         close.setFixedSize(28, 28)
@@ -106,29 +110,37 @@ class EngineRollbackConfirmDialog(QDialog):
             body.addWidget(_label("仍然回退？（不建议）", "rollbackOutcome", content))
         else:
             installation = item.installed_at.isoformat(sep=" ") if item.installed_at else item.stamp
-            self._card(body, content, "将应用 1 个回退点，替换引擎程序",
-                       f"安装时间 / 目录标记：{installation}\n来源：{item.archive_name or '无记录'}")
-            body.addWidget(_label("正式 Volume 不会被替换，也不会回到旧状态。", "rollbackNotice", content))
+            comparison = version_rows(body, content, preview, rollback=True)
+            self.explanation = QFrame(content)
+            explanation = QVBoxLayout(self.explanation)
+            explanation.setContentsMargins(0, 0, 0, 0)
+            explanation.setSpacing(10)
+            explanation.addWidget(comparison)
+            if not item.main_exe_sha256:
+                explanation.addWidget(_label("无清单，未核对目标主程序摘要。", "rollbackRisk", self.explanation))
+            self._card(explanation, self.explanation, "将应用 1 个回退点，替换引擎程序",
+                       f"换下时间 / 目录标记：{installation}\n当时更新包来源：{item.archive_name or '无记录'}")
+            explanation.addWidget(_label("正式 Volume 不会被替换，也不会回到旧状态。", "rollbackNotice", content))
             if sibling:
                 replace = tuple(getattr(preview, "replace_entries", ()) or ())
                 restore = tuple(getattr(preview, "restore_entries", ()) or ())
-                self._card(body, content, "替换范围 · 仅程序文件",
-                           f"换下 {len(replace)} 项：{'、'.join(replace) or '无'}\n恢复 {len(restore)} 项：{'、'.join(restore) or '无'}")
+                self._card(explanation, self.explanation, "替换范围 · 仅程序文件",
+                           f"换下 {len(replace)} 项：{'、'.join(replace) or '无'}\n恢复 {len(restore)} 项：{'、'.join(restore) or '无'}", replacing=True)
             else:
-                self._card(body, content, "替换范围 · 仅程序文件", "main.exe 与 _internal；正式 Volume 不参与替换。")
+                self._card(explanation, self.explanation, "替换范围 · 仅程序文件", "main.exe 与 _internal；正式 Volume 不参与替换。", replacing=True)
             actual = []
             engine_exe = getattr(paths, "engine_exe", None)
             if engine_exe is not None:
                 actual.append(f"当前引擎：{engine_exe}")
             actual.append(f"正式 Volume：{preview.volume_path}")
-            self._card(body, content, "实际路径", "\n".join(actual))
-            self._card(body, content, "数据快照不随回退恢复",
+            self._card(explanation, self.explanation, "实际路径", "\n".join(actual))
+            self._card(explanation, self.explanation, "数据快照不随回退恢复",
                        "回退只替换程序文件，不写回任何数据备份；恢复数据须另行单独确认，不在本回退内进行。")
-            self._card(body, content, "数据备份 · 完整 Volume", "回退前创建完整备份；BeforeEngineRollback 类别保留最近 2 份。")
-            self._card(body, content, "引擎历史 · 被换下的程序", "保存在 EngineSuperseded，不受上述两份数据备份轮换规则影响。")
+            self._card(explanation, self.explanation, "数据备份 · 完整 Volume", "回退前创建完整备份；BeforeEngineRollback 类别保留最近 2 份。")
+            self._card(explanation, self.explanation, "引擎历史 · 被换下的程序", "保存在 EngineSuperseded，不受上述两份数据备份轮换规则影响。")
             self.details_button = QToolButton(content)
             self.details_button.setObjectName("rollbackDetailsToggle")
-            self.details_button.setText("核对版本哈希、路径与恢复说明")
+            self.details_button.setText("核对完整摘要、替换范围与路径")
             self.details_button.setCheckable(True)
             self.details_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
             self.details_button.setArrowType(Qt.ArrowType.RightArrow)
@@ -143,6 +155,7 @@ class EngineRollbackConfirmDialog(QDialog):
             self.details.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             self.details.setFixedHeight(168)
             self.details.setPlainText(
+                f"当时更新包 SHA-256：{item.archive_sha256 or '无记录'}\n\n"
                 f"所选回退点：\n{item.directory}\n\n"
                 f"目标 {exe_name} SHA-256：\n{item.main_exe_sha256 or '无清单，未核对'}\n\n"
                 f"当前 {exe_name} SHA-256：\n{preview.current_main_sha256}\n\n"
@@ -157,7 +170,9 @@ class EngineRollbackConfirmDialog(QDialog):
             )
             self.details.hide()
             self.details_button.toggled.connect(self._toggle_details)
+            body.addWidget(self.explanation)
             body.addWidget(self.details)
+            self.explanation.hide()
         body.addStretch(1)
         self.body_scroll.setWidget(content)
         root.addWidget(self.body_scroll, 1)
@@ -169,13 +184,13 @@ class EngineRollbackConfirmDialog(QDialog):
         actions.addStretch(1)
         self.no_button = QPushButton("取消回退", footer)
         self.no_button.setObjectName("rollbackNo")
-        self.no_button.setFixedSize(100, 40)
+        self.no_button.setFixedSize(110, 40)
         self.no_button.setAutoDefault(False)
         self.no_button.setDefault(True)
         self.no_button.clicked.connect(self.reject)
         self.rollback_button = QPushButton("仍应用 1 个回退点（不建议）" if unverified else "应用 1 个回退点", footer)
         self.rollback_button.setObjectName("rollbackYes")
-        self.rollback_button.setFixedSize(270 if unverified else 190, 40)
+        self.rollback_button.setFixedSize(270 if unverified else 153, 40)
         self.rollback_button.setAutoDefault(False)
         self.rollback_button.clicked.connect(self._request_rollback)
         actions.addWidget(self.no_button)
@@ -186,18 +201,23 @@ class EngineRollbackConfirmDialog(QDialog):
             self._theme.theme_changed.connect(self._apply_theme)
         self._fit_to_owner()
 
-    def _card(self, body, parent, title, text):
+    def _card(self, body, parent, title, text, *, replacing=False):
         card = QFrame(parent)
         card.setObjectName("rollbackCard")
         fields = QVBoxLayout(card)
         fields.setContentsMargins(16, 12, 16, 12)
         fields.setSpacing(6)
-        fields.addWidget(_label(title, "rollbackOutcome", card))
+        heading = _label(title, "rollbackOutcome", card)
+        if replacing:
+            heading.setProperty("importance", "replace")
+        fields.addWidget(heading)
         fields.addWidget(_label(text, "rollbackMuted", card))
         body.addWidget(card)
 
     def _toggle_details(self, expanded):
         self.details.setVisible(expanded)
+        self.explanation.setVisible(expanded)
+        self._fit_to_owner()
         self.details_button.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
 
     def _request_rollback(self):
@@ -205,7 +225,7 @@ class EngineRollbackConfirmDialog(QDialog):
         self.accept()
 
     def _fit_to_owner(self):
-        self.setFixedSize(min(740, max(1, self._owner.width()-48)), min(440 if self.unverified else 660, max(1, self._owner.height()-80)))
+        self.setFixedSize(min(740 if self.unverified else 1076, max(1, self._owner.width()-48)), min(440 if self.unverified else (852 if self.details_button.isChecked() else 642), max(1, self._owner.height()-80)))
         self.move(self._owner.mapToGlobal(self._owner.rect().center()-self.rect().center()))
         self._shade.setGeometry(self._owner.rect())
 
@@ -231,7 +251,8 @@ class EngineRollbackConfirmDialog(QDialog):
         warning = "#F4C76B" if dark else p.warning_fg
         border = "#D9A441" if dark else "#C97B06"
         soft = "#342B1C" if dark else "#FFF7E6"
-        self._mark.setPixmap(vector_icon("warning", color=warning, size=22).pixmap(22,22))
+        if self.unverified:
+            self._mark.setPixmap(vector_icon("warning", color=warning, size=22).pixmap(22,22))
         r = "QDialog#"+self.objectName()
         self.setStyleSheet(f'''
 {r} {{ background:transparent; }}
@@ -257,4 +278,4 @@ class EngineRollbackConfirmDialog(QDialog):
 {r} QFrame#rollbackUnverifiedWarning {{ background:{soft};border:2px solid {border};border-radius:10px; }}
 {r} QLabel#rollbackWarningHeading {{ font-size:20px;font-weight:700;color:{warning}; }}
 {r} QLabel#rollbackWarningReason {{ font-size:14px;font-weight:600;color:{warning}; }}
-''' if self.unverified else ""))
+''' if self.unverified else comparison_css(dark)))

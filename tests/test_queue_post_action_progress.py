@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 from douk_manager.controller import ManagerController
+from douk_manager.integrations.screenshots import ScreenshotPreview, ScreenshotResult
 from douk_manager.operation import OperationContext, TaskCancelled
 
 
@@ -12,7 +13,10 @@ def fake_controller(screenshot="queue", index="queue", cleanup=True):
     owner._download_lifecycle_active = True
     owner.require_operational_ready = Mock()
     calls = []
-    def screenshots(**kwargs): calls.append('screenshots');return SimpleNamespace(moved=3)
+    result = ScreenshotResult(
+        3, tuple(f"已归档：A{n}.png" for n in (1, 2, 3)), ScreenshotPreview(3, 3, 3, 0, 0, 0)
+    )
+    def screenshots(**kwargs): calls.append('screenshots');return result
     def indexer(**kwargs): calls.append('index');return SimpleNamespace(display_summary=lambda label: label + '：合成结果')
     def cleaner(**kwargs): calls.append('cleanup');return SimpleNamespace(display_summary=lambda label: label + '：合成结果')
     owner._organize_screenshots = Mock(side_effect=screenshots)
@@ -44,7 +48,12 @@ class QueuePostProgressTests(unittest.TestCase):
 
     def test_original_cancel_boundary_prevents_following_calls(self):
         owner,_=fake_controller();events=[];context=OperationContext(progress_callback=events.append)
-        owner._organize_screenshots.side_effect=lambda **kwargs:(context.request_cancel(),SimpleNamespace(moved=1))[1]
+        archive = owner._organize_screenshots.side_effect
+        def cancel_after_archive(**kwargs):
+            result = archive(**kwargs)
+            context.request_cancel()
+            return result
+        owner._organize_screenshots.side_effect = cancel_after_archive
         with self.assertRaises(TaskCancelled):owner.run_post_actions('queue',context=context)
         owner._refresh_index.assert_not_called();owner._cleanup_index.assert_not_called()
 

@@ -8,6 +8,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 from douk_manager.controller import ManagerController, ControllerError
 from douk_manager.gui import MainWindow
+from douk_manager.integrations.screenshots import ScreenshotPreview, ScreenshotResult
 from douk_manager.core.queue_interruption_service import QueueInterruptionService
 from test_resume_activation import C2Fixture
 from test_engine_resume import prepared_service
@@ -145,7 +146,9 @@ class QueueInterruptionIntegrationTests(C2Fixture):
         owner._download_lifecycle_active = True
         owner.require_operational_ready = Mock()
         owner.restore_resume_settings = Mock()
-        owner._organize_screenshots = Mock(return_value=NS(moved=3))
+        owner._organize_screenshots = Mock(return_value=ScreenshotResult(
+            3, tuple(f"已归档：A{n}.png" for n in (1, 2, 3)), ScreenshotPreview(3, 3, 3, 0, 0, 0)
+        ))
         owner._refresh_index = Mock(return_value=NS(display_summary=lambda x:x))
         owner._cleanup_index = Mock(return_value=NS(display_summary=lambda x:x))
         return owner
@@ -210,6 +213,7 @@ class QueueInterruptionIntegrationTests(C2Fixture):
         MainWindow._submit_interruption_stage(owner, "save", Mock())
         self.assertEqual(service.phase, "RUNNING")
         self.assertFalse(service.blocking)
+        self.assertIn("原队列未完整保存；未请求停止", owner._interruption_notice_result)
 
     def test_summary_does_not_start_archive_until_save_worker_is_removed(self):
         service = QueueInterruptionService(self.store, self.activation)
@@ -291,7 +295,7 @@ class QueueInterruptionIntegrationTests(C2Fixture):
         def submit(spec, execute, **callbacks): calls.update(callbacks); return "synthetic-task"
         owner = NS(controller=NS(interrupted_queue=service), queue_output=object(),
             queue_pending=["old-next"], queue_current=object(), queue_active=True,
-            _submit_background=submit, _append_info=Mock(), _release_download_lifecycle=Mock(),
+            _submit_background=submit, _append_info=Mock(), _release_download_lifecycle=Mock(side_effect=service.release),
             _record_task_elapsed=Mock(), _record_queue_elapsed=Mock())
         run = owner.queue_current
         MainWindow._submit_interruption_stage(owner, "archive", Mock())
@@ -299,8 +303,45 @@ class QueueInterruptionIntegrationTests(C2Fixture):
         self.assertEqual(owner.queue_pending, [])
         self.assertFalse(owner.queue_active)
         owner._release_download_lifecycle.assert_called_once()
+        self.assertIn("未能归档中断位置", owner._interruption_notice_result)
         owner._record_task_elapsed.assert_called_once_with(run, "中断待核对")
         owner._record_queue_elapsed.assert_called_once_with("中断待核对")
+
+    def test_finished_original_notice_is_published_only_after_current_worker_is_removed(self):
+        service = QueueInterruptionService(self.store, self.activation)
+        service.phase, service.stopped, service.operation_id = "ARCHIVING_FINAL_EVIDENCE", True, uid(887)
+        owner = NS(controller=NS(interrupted_queue=service, startup_state=StartupState.READY),
+                   queue_output=object(), queue_pending=[], queue_current=None, queue_active=True,
+                   queue_save_interruption_button=Mock(), queue_interruption_notice=Mock(),
+                   _submit_background=Mock(return_value="archive"), _append_info=Mock(),
+                   _release_download_lifecycle=Mock(side_effect=service.release),
+                   _record_task_elapsed=Mock(), _record_queue_elapsed=Mock())
+        MainWindow._submit_interruption_stage(owner, "archive", Mock())
+        stale = owner._submit_background.call_args.kwargs
+        service.operation_id = uid(888)
+        MainWindow._submit_interruption_stage(owner, "archive", Mock())
+        current = owner._submit_background.call_args.kwargs
+        stale["on_success"]("ORIGINAL_FINISHED")
+        stale["on_removed"]()
+        owner._release_download_lifecycle.assert_not_called()
+        service.phase = "ORIGINAL_FINISHED"
+        current["on_success"]("ORIGINAL_FINISHED")
+        MainWindow._update_interruption_controls(owner)
+        owner.queue_interruption_notice.setText.assert_called_with("正在完成中断收尾，请稍候。")
+        current["on_removed"]()
+        current["on_removed"]()
+        owner._release_download_lifecycle.assert_called_once()
+        self.assertEqual(service.phase, "IDLE")
+        MainWindow._update_interruption_controls(owner)
+        owner.queue_interruption_notice.setText.assert_called_with("原下载已结束，不生成空续跑任务。")
+        for source in ("selected", "resume"):
+            owner.queue_run_source = source
+            owner.queue_started_at = None
+            with patch.object(MainWindow, "_update_elapsed_labels"), patch.object(MainWindow, "_queue_monitor_started"):
+                MainWindow._mark_download_started(owner, NS(task_log=self.root / f"{source}.log"))
+            MainWindow._update_interruption_controls(owner)
+            owner.queue_interruption_notice.setText.assert_called_with("请选择已保存快照核对；查看不会自动续跑。")
+            owner._interruption_notice_result = "原下载已结束，不生成空续跑任务。"
 
     def test_restore_conflict_enters_existing_readonly_state(self):
         from douk_manager.startup import StartupState
@@ -556,6 +597,14 @@ class QueueInterruptionCloseoutTests(_QueueCoordinatorFixture):
         self.engine._terminate_process_tree.assert_called_once()
         self.engine.summarize_finished_run.assert_called_once()
         self.assertEqual(len(self.probe_threads), 3)
+        notice = self.window.queue_interruption_notice
+        expected = "原队列已保存且停止已确认，可另选任务；续跑需明确选择快照。"
+        self.assertEqual(self.service.phase, "IDLE")
+        for page in ("结果看板", "下载队列"):
+            self.window.navigate_to_page_label(page)
+            for _ in range(3):
+                self.window._poll_processes()
+            self.assertEqual(notice.text(), expected)
 
         self.window.queue_resume_saved_button.click()
         dialog = self.window._interruption_resume_dialog
@@ -567,7 +616,10 @@ class QueueInterruptionCloseoutTests(_QueueCoordinatorFixture):
         self.assertEqual(dialog._view.plan.position.last_confirmed_a_number, 1)
         self.assertIn("A1", dialog.position.text())
         self.assertIn(snapshot.templates[2].template_id, [item.template_id for item in dialog._view.plan.templates])
+        self.assertEqual(notice.text(), expected)
         dialog.reject()
+        self.window._poll_processes()
+        self.assertEqual(notice.text(), expected)
         self.assert_finished_and_close()
 
     def test_original_interruption_with_unknown_stop_preserves_snapshot_and_write_gate(self):
@@ -581,6 +633,7 @@ class QueueInterruptionCloseoutTests(_QueueCoordinatorFixture):
         with self.assertRaises(ValueError):
             self.store.read_final_evidence(snapshot.snapshot_id)
         self.assertEqual(self.service.phase, "REVIEW_REQUIRED")
+        self.assertIn("中断待核对", self.window.queue_interruption_notice.text())
         self.assertTrue(self.controller._download_lifecycle_active)
         self.assertTrue(self.run.review_control.is_file())
         self.assert_interruption_elapsed_stopped("中断待核对")
@@ -752,6 +805,10 @@ class ResumePostMonitorTests(_QueueCoordinatorFixture):
             for timing in ("batch", "queue"):
                 binding = NS(timing=timing, task_id=timing, generation=1, deduplicate_key=timing)
                 MainWindow._queue_post_begin(self.window, binding)
+                scope = MainWindow._queue_monitor_scope(self.window, binding)
+                for stage, mode in expected.items():
+                    if mode == timing:
+                        state.progress(scope, f"queue_post:{stage}:completed")
                 MainWindow._queue_post_settled(self.window, binding, NS(name="SUCCEEDED"))
             MainWindow._queue_monitor_finished(self.window, "已完成")
         self.assertEqual(state.states, dict.fromkeys(expected, "completed"))

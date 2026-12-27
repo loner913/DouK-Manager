@@ -36,7 +36,9 @@ def build_result_dashboard_page(owner, *, account_model_factory, log_output_fact
     header.addWidget(QLabel("任务"))
     owner.dashboard_task_selector = QComboBox()
     owner._mark_safe_widget(owner.dashboard_task_selector)
-    owner.dashboard_task_selector.setMinimumContentsLength(34)
+    # Let the selector shrink before the evidence column scrolls off screen.
+    # The current task label below retains the complete template name.
+    owner.dashboard_task_selector.setMinimumContentsLength(12)
     owner.dashboard_task_selector.setSizeAdjustPolicy(
         QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
     )
@@ -58,7 +60,10 @@ def build_result_dashboard_page(owner, *, account_model_factory, log_output_fact
     header.addWidget(owner.dashboard_open_task_button)
     owner.dashboard_native_selector = QComboBox()
     owner._mark_safe_widget(owner.dashboard_native_selector)
-    owner.dashboard_native_selector.setMinimumContentsLength(18)
+    owner.dashboard_native_selector.setMinimumContentsLength(12)
+    owner.dashboard_native_selector.setSizeAdjustPolicy(
+        QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+    )
     header.addWidget(owner.dashboard_native_selector)
     owner.dashboard_open_native_button = declare_button_role(QPushButton("打开原始日志"), 'secondary')
     owner._mark_safe_widget(owner.dashboard_open_native_button)
@@ -236,6 +241,9 @@ def build_result_dashboard_page(owner, *, account_model_factory, log_output_fact
     owner.log_stats_content = QWidget()
     log_stats_content_layout = QVBoxLayout(owner.log_stats_content)
     log_stats_content_layout.setContentsMargins(0, 0, 0, 0)
+    from .diagnostic_session import Diagnostics
+    owner.diagnostics = Diagnostics(owner, scroll_area)
+    log_stats_content_layout.addWidget(owner.diagnostics.panel)
     log_stats_note = QLabel(
         "以下数字来自本次分析所选任务新增的引擎原生日志片段。\n"
         "a_bogus 与 x-secsdk-web-signature 次数相同属于正常，不代表签名降级；"

@@ -15,6 +15,8 @@ class QueueMonitorStateTests(unittest.TestCase):
                 expected = (screenshot, index, index if cleanup else "none")
                 for stage, mode in zip(STAGES, expected):
                     self.assertEqual(state.states[stage], "disabled" if mode == "none" else "waiting" if mode == timing else "other")
+                    if mode == timing:
+                        state.progress(scope, f"queue_post:{stage}:completed")
                 state.settle(scope, "SUCCEEDED")
                 for stage, mode in zip(STAGES, expected):
                     self.assertEqual(state.states[stage], "disabled" if mode == "none" else "completed" if mode == timing else "other")
@@ -57,6 +59,17 @@ class QueueMonitorStateTests(unittest.TestCase):
         state.begin(key);state.settle(key, "SUCCEEDED")
         self.assertTrue(state.disabled)
         self.assertEqual(set(state.states.values()), {"disabled"})
+
+    def test_success_without_stage_evidence_does_not_claim_completion(self):
+        state = QueueMonitorState()
+        state.configure("queue", "queue", True)
+        state.start("life")
+        scope = PostScope("life", "queue", "", "task", 1)
+        state.begin(scope)
+        state.progress(scope, "queue_post:screenshots:empty")
+        state.progress(scope, "queue_post:index:running")
+        state.settle(scope, "SUCCEEDED")
+        self.assertEqual(state.states, dict(screenshots="empty", index="review", cleanup="review"))
 
     def test_next_template_does_not_display_or_accept_previous_batch_completion(self):
         state=QueueMonitorState();state.configure('batch','queue',True);state.start('life')

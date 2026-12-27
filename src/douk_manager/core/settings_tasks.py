@@ -4,7 +4,7 @@ import copy
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +12,7 @@ from douk_manager.operation import OperationContext, OperationProgress
 
 from douk_manager.config import ManagedPaths
 from douk_manager.core.backup import BackupService
+from douk_manager.core.task_dates import TaskDateError, custom_start, date_groups, validate_active
 from douk_manager.core.json_store import read_json, write_json_atomic
 from douk_manager.core.locks import critical_section
 from douk_manager.core.selector import Selection, compact_numbers, parse_selection, split_batches
@@ -40,12 +41,10 @@ class EarliestRule:
 
     @classmethod
     def from_text(cls, text: str) -> "EarliestRule":
-        stripped = text.strip()
-        if not stripped:
-            return cls.empty()
-        if re.fullmatch(r"-?\d+", stripped):
-            return cls(True, int(stripped))
-        return cls(True, stripped)
+        try:
+            return cls(True, custom_start(text))
+        except TaskDateError as exc:
+            raise SettingsTaskError(str(exc)) from exc
 
 
 @dataclass(frozen=True)
@@ -57,6 +56,7 @@ class SelectionPreview:
     selected_blank_urls: int
     unselected_positions: int
     compact: str
+    dates: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -115,6 +115,7 @@ class MasterEarliestPreview:
     master_total: int
     master_content_hash: str
     change: bool
+    dates: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -176,6 +177,7 @@ class SettingsTaskService:
             raise SettingsTaskError("earliest处理规则无效。")
         accounts = self._accounts(document, 'settings_master.json')
         selection = parse_selection(expression, len(accounts))
+        dates = self.preview_dates(document, selection.numbers, rule, "主档")
         changed = tuple(number for number in selection.numbers if rule.change
                         and _json_value(accounts[number - 1].get('earliest')) != _json_value(rule.value))
         changed_set = set(changed)
@@ -195,6 +197,7 @@ class SettingsTaskService:
             blank_url_numbers=tuple(n for n in changed if not str(accounts[n - 1].get('url', '')).strip()),
             before_values=tuple(before.values()), after_value=copy.deepcopy(rule.value),
             master_total=len(accounts), master_content_hash=digest, change=rule.change,
+            dates=dates,
         )
 
     def preview_master_earliest(self, expression: str, rule: EarliestRule) -> MasterEarliestPreview:
@@ -265,13 +268,16 @@ class SettingsTaskService:
                 raise SettingsTaskError(f"{name} 的 A{index} 不是对象。")
         return accounts
 
-    def preview(self, expression: str) -> SelectionPreview:
+    def preview(self, expression: str, rule=None) -> SelectionPreview:
         master = self.load_master()
         accounts = self._accounts(master, "settings_master.json")
         selection = self._master_enabled_selection(
             accounts, parse_selection(expression, len(accounts))
         )
-        return self._preview_selection(accounts, selection)
+        preview = self._preview_selection(accounts, selection)
+        if rule is not None:
+            preview = replace(preview, dates=self.preview_dates(master, selection.numbers, rule))
+        return preview
 
     @staticmethod
     def _master_enabled_selection(
@@ -309,6 +315,7 @@ class SettingsTaskService:
         private_matches: tuple[RecentPrivateMatch, ...],
         validity_days: int,
         decisions: tuple[PrivateReferenceDecision, ...] = (),
+        rule: EarliestRule | None = None,
     ) -> SmartSelectionPreview:
         master = self.load_master()
         accounts = self._accounts(master, "settings_master.json")
@@ -328,6 +335,8 @@ class SettingsTaskService:
                 compact_numbers(effective_numbers),
             )
             effective = self._preview_selection(accounts, selection)
+            if rule is not None:
+                effective = replace(effective, dates=self.preview_dates(master, selection.numbers, rule))
         return SmartSelectionPreview(
             requested=requested,
             effective=effective,
@@ -335,6 +344,13 @@ class SettingsTaskService:
             validity_days=validity_days,
             decisions=decisions,
         )
+
+    @staticmethod
+    def preview_dates(document, numbers, rule, source="任务"):
+        try:
+            return date_groups(document["accounts_urls"], numbers, rule=rule, source=source)
+        except TaskDateError as exc:
+            raise SettingsTaskError(str(exc)) from exc
 
     def build_task_document(
         self,
@@ -350,6 +366,7 @@ class SettingsTaskService:
             if position in selected and task_earliest.change:
                 account["earliest"] = task_earliest.value
         task["run_command"] = "5 1 1 Q"
+        self.preview_dates(task, selection.numbers, task_earliest)
         return task
 
     def create_task(
@@ -395,6 +412,7 @@ class SettingsTaskService:
                 for number in selection.numbers:
                     master_accounts[number - 1]["earliest"] = task_earliest.value
             task = self.build_task_document(master_new, selection, task_earliest)
+            preview = replace(preview, dates=self.preview_dates(task, selection.numbers, task_earliest))
 
             safe_name = _safe_task_name(task_name or preview.compact.replace(",", "_"))
             task_path = _unique_task_path(self.paths.tasks, safe_name)
@@ -494,6 +512,10 @@ class SettingsTaskService:
             ):
                 raise SettingsTaskError("模板内账号均被主档永久停用。")
             raise SettingsTaskError("任务没有启用任何账号。")
+        try:
+            validate_active(task, "旧模板")
+        except TaskDateError as exc:
+            raise SettingsTaskError(str(exc)) from exc
         return task, tuple(vetoed_numbers), len(stored_accounts), len(latest_accounts)
 
     def activate_existing_task(self, task_path: Path) -> ActivatedTask:
@@ -524,6 +546,21 @@ class SettingsTaskService:
                 snapshot,
             )
 
+    def preview_batch_dates(self, start, end, size, rule):
+        master = self.load_master()
+        accounts = self._accounts(master, "settings_master.json")
+        if end > len(accounts):
+            raise SettingsTaskError(f"结束编号 A{end} 超过当前最大编号 A{len(accounts)}。")
+        groups = []
+        for first, last in split_batches(start, end, size):
+            selected = self._master_enabled_selection(
+                accounts, parse_selection(f"A{first}-A{last}", len(accounts)))
+            if not selected.numbers:
+                raise SettingsTaskError(f"批次 A{first}-A{last} 内账号均被主档永久停用。")
+            groups.append(f"批次 A{first}-A{last}")
+            groups.extend(self.preview_dates(master, selected.numbers, rule, groups[-1]))
+        return tuple(groups)
+
     def generate_batches(
         self,
         start: int,
@@ -553,7 +590,10 @@ class SettingsTaskService:
                         "未生成任何批次任务。"
                     )
                 preview = self._preview_selection(accounts, selection)
-                task = self.build_task_document(master, selection, task_earliest)
+                try:
+                    task = self.build_task_document(master, selection, task_earliest)
+                except SettingsTaskError as exc:
+                    raise SettingsTaskError(f"批次 {expression} · {exc} 未生成任何批次任务。") from exc
                 try:
                     json.dumps(task, ensure_ascii=False, indent=2)
                 except (TypeError, ValueError) as exc:

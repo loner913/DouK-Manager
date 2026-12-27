@@ -354,6 +354,8 @@ class DownloadResultsPresenter(QObject):
             complete = "完整" if detail.complete is True else "不完整" if detail.complete is False else "未知"
             reliable = "可靠" if detail.reliable is True else "未确认可靠" if detail.reliable is False else "未知"
             self.evidence.setText(f"完整性：{complete}\n可靠性：{reliable}\n退出码：{detail.exit_code if detail.exit_code is not None else '未知'}")
+            if getattr(row, "work_note", ""):
+                self.evidence.setText(self.evidence.text() + "\n" + row.work_note)
         self.empty.setVisible(selected is None)
         self.content.setVisible(selected is not None)
         self.source_button.setEnabled(selected is not None)

@@ -27,6 +27,28 @@ class ScreenshotResult:
     preview: ScreenshotPreview
 
 
+class ScreenshotArchiveIncomplete(organizer.OrganizerError):
+    """File operations started, so the archive may be partial."""
+
+
+def archive_counts(value: object) -> tuple[int | None, int | None]:
+    messages = getattr(value, "messages", None)
+    total = getattr(value, "moved", None)
+    if not isinstance(messages, (tuple, list)) or type(total) is not int or total < 0 or total != len(messages):
+        return None, None
+    archived = retained = 0
+    for message in messages:
+        if not isinstance(message, str):
+            return None, None
+        if message.startswith("已归档："):
+            archived += 1
+        elif message.startswith("已复制但源图删除失败，两处均保留："):
+            retained += 1
+        else:
+            return None, None
+    return archived, retained
+
+
 class ScreenshotService:
     def preview(
         self,
@@ -89,6 +111,11 @@ class ScreenshotService:
         for index, plan in enumerate(second_plans):
             if context is not None and index == 0:
                 context.enter_critical_phase()
-            messages.append(organizer.safe_move(plan))
+            try:
+                messages.append(organizer.safe_move(plan))
+            except (OSError, organizer.OrganizerError) as exc:
+                raise ScreenshotArchiveIncomplete(
+                    f"处理第 {index + 1}/{len(second_plans)} 张时中止，请核对收件箱和归档目录。{exc}"
+                ) from exc
         return ScreenshotResult(len(messages), tuple(messages), preview)
 

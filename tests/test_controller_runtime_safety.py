@@ -43,7 +43,7 @@ from douk_manager.core.settings_tasks import EarliestRule, SettingsTaskService
 from douk_manager.gui import MainWindow
 from douk_manager.integrations import indexer as indexer_module
 from douk_manager.integrations.indexer import IndexService
-from douk_manager.integrations.screenshots import ScreenshotService
+from douk_manager.integrations.screenshots import ScreenshotPreview, ScreenshotResult, ScreenshotService
 from douk_manager.operation import OperationContext, TaskCancelled
 from douk_manager.vendor import collector_server, screenshot_organizer
 from tests.helpers import make_test_paths
@@ -177,7 +177,9 @@ class ControllerRuntimeSafetyTests(unittest.TestCase):
         )
         controller.logger = Mock()
         controller.screenshots = Mock()
-        controller.screenshots.execute.return_value = SimpleNamespace(moved=2)
+        controller.screenshots.execute.return_value = ScreenshotResult(
+            2, ("已归档：A1.png", "已归档：A2.png"), ScreenshotPreview(2, 2, 2, 0, 0, 0)
+        )
         controller.indexer = Mock()
         refresh_result = Mock(name="refresh_result")
         refresh_result.display_lines.return_value = ("refresh numeric log",)
@@ -1100,7 +1102,7 @@ class ControllerRuntimeSafetyTests(unittest.TestCase):
 
         def screenshot(*_args, context=None):
             calls.append(("screenshot", context))
-            return SimpleNamespace(moved=2)
+            return controller.screenshots.execute.return_value
 
         def refresh(*_args, context=None):
             calls.append(("refresh", context))
@@ -1138,7 +1140,7 @@ class ControllerRuntimeSafetyTests(unittest.TestCase):
         def screenshot(*_args, context=None):
             self.assertIs(context, context_token)
             self.assertTrue(context.request_cancel())
-            return SimpleNamespace(moved=2)
+            return controller.screenshots.execute.return_value
 
         context_token = context
         controller.screenshots.execute.side_effect = screenshot
@@ -1201,7 +1203,7 @@ class ControllerRuntimeSafetyTests(unittest.TestCase):
             controller.startup_state = self._startup_state().CLOSING
             self.assertFalse(context.request_cancel())
             calls.append("screenshot")
-            return SimpleNamespace(moved=2)
+            return controller.screenshots.execute.return_value
 
         def refresh(*_args, context=None):
             self.assertIs(context, context_token)
@@ -1232,7 +1234,7 @@ class ControllerRuntimeSafetyTests(unittest.TestCase):
             self.assertIs(context, context_token)
             context.enter_critical_phase()
             controller.startup_state = self._startup_state().CLOSING
-            return SimpleNamespace(moved=2)
+            return controller.screenshots.execute.return_value
 
         context_token = context
         controller.screenshots.execute.side_effect = screenshot

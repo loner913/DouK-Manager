@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import time
+from html import escape
 from ...core.download_progress import DownloadProgressSnapshot
 from ...ui_state import QueueResultViewPreference
 from ..theme.tokens import PageColors
@@ -14,6 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...queue_monitor import STAGES, STAGE_LABELS, STATE_LABELS
+from .queue_results import QueueResults, queue_disclosure
 from ..icons import icon_pixmap, vector_icon
 from ..dialogs.master_persist_confirm import ContentSizedLabel
 
@@ -32,6 +34,23 @@ def _row(*widgets) -> QHBoxLayout:
     for widget in widgets:
         layout.addWidget(widget)
     return layout
+
+
+def set_queue_clock(label, title, reading):
+    if not isinstance(label, QLabel) or label.property("queueText") != "clock":
+        label.setText(f"{title}\n{reading}")
+        return
+    value, qualifier = reading, ""
+    if "（" in reading:
+        value, suffix = reading.split("（", 1)
+        qualifier = "　（" + suffix
+    elif reading == "— 未等待":
+        value, qualifier = "—", "　未等待"
+    label.setText(
+        f'<span style="font-size:13px">{escape(title)}</span><br>'
+        f'<span style="font-size:20px;font-weight:700">{escape(value)}</span>'
+        f'<span style="font-size:12px">{escape(qualifier)}</span>'
+    )
 
 
 from shiboken6 import isValid
@@ -160,6 +179,7 @@ class AccountProgressWidget(QFrame):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         self.setMinimumWidth(0)
         self._snapshot = None
+        self._stage = ""
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 16, 20, 16)
         root.setSpacing(12)
@@ -201,7 +221,7 @@ class AccountProgressWidget(QFrame):
         details = QHBoxLayout()
         details.setSpacing(16)
         self.values = []
-        for index, text in enumerate(("累计文件数", "当前作品", "最近日志活动", "总数核对")):
+        for index, text in enumerate(("本模板已记录成功文件", "最近作品记录", "下载引擎日志", "总数核对")):
             if index:
                 details.addWidget(_line(vertical=True))
             column = QVBoxLayout()
@@ -249,6 +269,7 @@ class AccountProgressWidget(QFrame):
         monitor = self.parentWidget()
         if monitor is not None and monitor.objectName() == "queueMonitor" and monitor.layout() is not None:
             monitor_layout = monitor.layout()
+            monitor_layout.invalidate()
             minimum = monitor_layout.totalMinimumSize().height()
             if monitor_layout.hasHeightForWidth():
                 minimum = max(minimum, monitor_layout.totalHeightForWidth(monitor.width()))
@@ -269,10 +290,11 @@ class AccountProgressWidget(QFrame):
 
     def _theme_changed(self, *_args):
         if self._snapshot is not None:
-            self.render_progress(self._snapshot)
+            self.render_progress(self._snapshot, stage=self._stage)
 
-    def render_progress(self, snapshot: DownloadProgressSnapshot | None, *, now=None):
+    def render_progress(self, snapshot: DownloadProgressSnapshot | None, *, now=None, stage=""):
         self._snapshot = snapshot
+        self._stage = stage
         self.setVisible(snapshot is not None)
         if snapshot is None:
             return
@@ -285,11 +307,17 @@ class AccountProgressWidget(QFrame):
         self.total.setText(f"/ {s.planned}")
         self.total.setVisible(not s.mismatch)
         self.percentage.setText("—" if percent is None else f"{percent:.1f}".rstrip("0").rstrip(".") + "%")
-        self.percent_caption.setText("暂不提供百分比" if percent is None else "上次确认比例" if stale else "账号完成比例")
+        self.percent_caption.setText("暂不提供百分比" if percent is None else "上次确认比例" if stale or s.limited else "账号完成比例")
         self.meter.setVisible(percent is not None)
         self.meter.setValue(round((percent or 0) * 10))
-        if s.terminal_count is not None:
+        if s.limited and s.terminal_count is not None:
+            current = f"连续进度确认 {s.completed} 个，另有引擎收尾报告处理 {s.terminal_count} 个账号"
+        elif s.terminal_count is not None:
             current = "本次账号处理已结束" if s.finished else f"本次确认处理 {s.completed} 个账号"
+        elif s.limited:
+            current = f"日志解析受限，保留已确认的 {s.completed} 个账号"
+        elif s.current == s.planned and s.planned and not s.interrupted:
+            current = f"正在处理最后一个账号（第 {s.current} 个），尚未收到收尾记录"
         elif s.current:
             current = f"{'中断时处于' if s.interrupted else '当前处理'}第 {s.current} / {s.planned} 个账号；当前账号完成尚未确认"
         else:
@@ -297,28 +325,67 @@ class AccountProgressWidget(QFrame):
         self.current.setText(("保留上次确认：" if s.mismatch or stale else "") + current)
         self.reconcile.setVisible(s.mismatch)
         self.reconcile.setText(f"启动计划 {s.planned} 个账号 · 日志总数 {s.logged_total if s.logged_total is not None else '尚未确认'} · {s.issue or '启动计划与日志不一致'}")
-        work = (f"{s.work_type} · 第 {s.work_index} 个" if s.work_type else "尚未收到作品记录")
-        activity = "尚未收到日志" if s.last_activity is None else f"{max(0, int(now - s.last_activity))} 秒前"
+        work = f"{s.work_type} · {s.work_status}" if s.work_status else "未确认"
+        if stage == "等待查看结果":
+            activity = "等待查看"
+        elif s.terminal_count is not None or stage or s.interrupted:
+            activity = "引擎已结束" if s.terminal_count is not None or stage else "采样已停止"
+        elif s.limited:
+            activity = "日志解析受限"
+        elif s.last_activity is None:
+            activity = "尚未收到日志"
+        else:
+            age = max(0, int(now - s.last_activity))
+            activity = f"{age} 秒前更新" if age < 15 else f"已 {age} 秒无新日志"
         check = "启动计划与日志不一致" if s.mismatch else "等待日志对账" if s.logged_total is None else "与启动计划一致"
-        for label, text in zip(self.values, (str(s.files), "本次处理已结束" if s.terminal_count is not None else work, activity, check)):
-            label.setText(text + ("（上次确认）" if stale else ""))
+        if s.issue and s.logged_total == s.planned:
+            check = "日志证据待核对"
+        if s.logged_total is None or (not s.files and (s.mismatch or stale or s.skipped_lines)):
+            files = "未确认"
+        else:
+            files = f"{s.files:,}"
+            if s.mismatch or stale:
+                files += "（上次确认）"
+            elif s.skipped_lines or s.interrupted or (s.terminal_count is not None and not s.files_complete):
+                files += "（部分）"
+        if s.work_status and (stale or s.mismatch):
+            work += "（上次确认）"
+        for label, text in zip(self.values, (files, work, activity, check)):
+            label.setText(text)
         tone, message = "info", ""
         if s.mismatch:
             tone, message = "warning", "账号进度对账异常。保留此前确认数量，百分比暂不提供；冲突数据不能作为全部完成的依据。"
+        elif stage in ("汇总失败", "汇总协议失败", "已取消", "汇总已取消", "中断待核对", "异常中止"):
+            tone, message = "danger", f"{stage}。请查看队列运行日志，保留已确认的账号记录。"
         elif stale:
             tone, message = "warning", "暂时无法读取新增日志。保留上次确认值，不凭静默推断任务成功或失败。"
+        elif s.limited:
+            tone, message = "warning", f"日志解析受限，已跳过 {s.skipped_lines} 行超长日志。保留上次确认进度。"
         elif s.finished:
-            tone, message = "success", f"本次账号处理已结束\n已确认完成处理 {s.completed} / {s.planned} 个账号，正在汇总结果。下载是否成功以最终账号汇总为准。"
+            tone = "success" if not stage else "info"
+            message = {
+                "结果汇总中": "正在汇总账号结果。",
+                "等待查看结果": "结果已汇总，请在下载窗口按任意键继续。",
+                "结果已汇总": "账号结果已汇总，等待收尾。",
+                "已完成": "队列已结束，请查看本模板结果。",
+                "后续处理中": "结果已汇总，正在执行后续处理。",
+                "等待下一模板": "结果已汇总，等待下一模板。",
+                "队列已暂停": "结果已汇总，队列已暂停。",
+            }.get(stage, stage if stage and stage != "等待汇总" else "账号处理已结束，等待汇总。")
+            message += "\n下载是否成功以最终账号汇总为准。"
         elif s.terminal_count is not None:
             tone, message = "warning", f"本次仅部分完成：{s.completed} / {s.planned}；另有 {s.planned - s.completed} 个未确认处理，不补齐为100%。"
         elif s.interrupted:
             tone, message = "danger", "运行已中断。\n未收到账号收尾结果，保留此前已确认完成的账号，后续结果仍须汇总核对。"
-        elif s.quiet(now):
+        elif not stage and s.quiet(now):
             tone, message = "warning", "可能处于批间等待（推断）\n根据账号位置和日志静默情况提示，不代表引擎已报告暂停；当前账号不提前计为完成。"
+        if s.skipped_lines and not s.limited:
+            message = (message + f" 已跳过 {s.skipped_lines} 行超长日志，后续账号进度已恢复。").strip()
         self.notice.setProperty("progressTone", tone)
         self.notice.setVisible(bool(message))
         self.notice_text.setText(message)
-        self.help.setText("完成处理不等于下载成功；最终结果以账号汇总为准。" if not s.mismatch else "对账异常不增删任务，也不自动取消当前下载。")
+        self.help.setText("下载引擎日志反映引擎输出，下方队列日志记录管理器事件。完成处理不等于下载成功。"
+                          if not s.mismatch else "对账异常不增删任务，也不自动取消当前下载。")
         self._apply_progress_theme(tone)
 
     def _apply_progress_theme(self, tone):
@@ -332,7 +399,8 @@ class AccountProgressWidget(QFrame):
             "warning": (PageColors.WARNING_DARK_TEXT if dark else PageColors.WARNING_TEXT,
                         PageColors.WARNING_BACKGROUND_DARK if dark else PageColors.WARNING_BACKGROUND_LIGHT),
             "danger": ("#FF7182" if dark else p.danger_fg, "#381B23" if dark else "#FFF1F2"),
-            "info": (p.primary_fg, PageColors.INFORMATION_BACKGROUND_DARK if dark else PageColors.INFORMATION_BACKGROUND_LIGHT),
+            "info": (p.primary_on_selected if dark else p.primary_fg,
+                     PageColors.INFORMATION_BACKGROUND_DARK if dark else PageColors.INFORMATION_BACKGROUND_LIGHT),
         }[tone]
         self.notice_icon.setPixmap(vector_icon("check" if tone == "success" else "info", color=foreground, size=22).pixmap(22, 22))
         self.setStyleSheet(f'''
@@ -372,9 +440,24 @@ class QueueMonitorWidget(QFrame):
         heading = _heading("运行监视", 3)
         heading.addWidget(self.status)
         heading.addStretch()
-        heading.addWidget(owner.queue_elapsed_label)
-        heading.addWidget(owner.task_elapsed_label)
         root.addLayout(heading)
+        owner.review_elapsed_label = _label("")
+        clocks = QHBoxLayout()
+        clocks.setSpacing(14)
+        for index, (label, title) in enumerate((
+            (owner.task_elapsed_label, "本任务下载用时"), (owner.review_elapsed_label, "等待查看"),
+            (owner.queue_elapsed_label, "本次队列总时长"),
+        )):
+            if index:
+                clocks.addWidget(_line(vertical=True))
+            label.setProperty("queueText", "clock")
+            label.setProperty("queueAccent", index == 0)
+            label.setTextFormat(Qt.TextFormat.RichText)
+            label.setWordWrap(True)
+            label.setMinimumWidth(0)
+            set_queue_clock(label, title, "未开始")
+            clocks.addWidget(label, 1)
+        root.addLayout(clocks)
         self.current = _label("尚未启动队列", "strong")
         self.description = _label("勾选模板后，可从运行控制区开始运行。", "secondary")
         self.position = _label("", "muted")
@@ -410,8 +493,6 @@ class QueueMonitorWidget(QFrame):
         flow.setSpacing(10)
         self.flow_nodes = []
         for index, title in enumerate(("下载", "结果汇总", "查看结果", "后续处理", "结束")):
-            if index:
-                flow.addWidget(_label("→", "muted"))
             frame = QFrame(self)
             frame.setProperty("queueFlow", "waiting")
             row = QHBoxLayout(frame)
@@ -432,9 +513,11 @@ class QueueMonitorWidget(QFrame):
         root.addLayout(flow)
         self.account_progress = AccountProgressWidget(owner, self)
         root.addWidget(self.account_progress)
+        self.results = QueueResults(self)
+        root.addWidget(self.results)
         self.post_band = QFrame(self)
         self.post_band.setObjectName("queuePostBand")
-        self.post_band.setProperty("queuePanel", True)
+        self.post_band.setProperty("queuePostBand", True)
         post_layout = QVBoxLayout(self.post_band)
         post_layout.setContentsMargins(14, 12, 14, 12)
         post_layout.setSpacing(8)
@@ -456,7 +539,7 @@ class QueueMonitorWidget(QFrame):
             stage_row = QHBoxLayout(stage)
             stage_row.setContentsMargins(0, 0, 0, 0)
             stage_row.setSpacing(8)
-            dot, title, status = _label(str(index + 1), "muted"), _label(STAGE_LABELS[key]), _label("未启用", "status")
+            dot, title, status = _label(str(index + 1), "muted"), _label(STAGE_LABELS[key], "secondary"), _label("未启用", "status")
             dot.setFixedSize(20, 20)
             dot.setAlignment(Qt.AlignmentFlag.AlignCenter)
             dot.setProperty("queueMark", "waiting")
@@ -472,15 +555,23 @@ class QueueMonitorWidget(QFrame):
         self.log_panel.setObjectName("queueLogPanel")
         self.log_panel.setProperty("queuePanel", True)
         log_layout = QVBoxLayout(self.log_panel)
-        log_layout.setContentsMargins(0, 0, 0, 0)
+        log_layout.setContentsMargins(10, 4, 10, 4)
         log_layout.setSpacing(0)
+        self.log_toggle = queue_disclosure("队列运行日志 · 管理器事件")
+        log_heading = _row(self.log_toggle)
+        log_layout.addLayout(log_heading)
         self.output = owner.queue_output
         self.output.setProperty("legacyModernized", True)
         self.output.setObjectName("queueLogOutput")
         self.output.setFixedHeight(176)
         self.output.setPlaceholderText("队列运行、下载结果汇总和后续处理信息会显示在这里。")
         self.log_surface = SessionLogSurface(self.output, "queue", self.log_panel)
+        log_heading.addWidget(self.log_surface.badge)
+        log_heading.addStretch()
         log_layout.addWidget(self.log_surface)
+        self.log_surface.title.hide()
+        self.log_toggle.bind_body(self.log_surface, self._resize_log)
+        self.log_toggle.toggled.connect(self.log_toggle.set_body_visible)
         self.pause_scroll = self.log_surface.pause
         self.copy_log = self.log_surface.copy
         self.open_log = self.log_surface.full
@@ -495,6 +586,11 @@ class QueueMonitorWidget(QFrame):
         theme = getattr(owner, "_modern_theme", None)
         if theme is not None:
             theme.theme_changed.connect(self._refresh_status_theme)
+
+    def _resize_log(self):
+        self.log_panel.layout().invalidate()
+        self.log_panel.updateGeometry()
+        self.account_progress._sync_progress_height()
 
     def toggle_scroll(self):
         self._paused = not self._paused
@@ -581,7 +677,12 @@ class QueueMonitorWidget(QFrame):
             if getattr(self.owner, "queue_paused", False):
                 description += " 后续队列已暂停。"
         now = time.monotonic()
-        self.account_progress.render_progress(account_progress, now=now)
+        timing = getattr(self.owner, "_queue_timing", None)
+        stage = status if phase > 0 or (timing and timing.end is not None) or status in ("等待下一模板", "队列已暂停") else ""
+        self.account_progress.render_progress(account_progress, now=now, stage=stage)
+        self.results.refresh(timing, account_progress, status, getattr(self.owner, "_queue_monitor_total", 0), now)
+        if timing and timing.rows and timing.current.stopped is not None:
+            keep_console = timing.current.review_enabled
         header_status = status
         header_tone = "failed" if account_interrupted else ""
         if phase in (0, 1) and isinstance(account_progress, DownloadProgressSnapshot):
@@ -590,6 +691,8 @@ class QueueMonitorWidget(QFrame):
                 header_status, header_tone = "总数对账异常", "warning"
             elif progress.unavailable:
                 header_status, header_tone = "日志暂不可用", "warning"
+            elif progress.limited:
+                header_status, header_tone = "日志解析受限", "warning"
             elif progress.finished:
                 if phase == 1:
                     header_tone = "completed"
@@ -604,6 +707,21 @@ class QueueMonitorWidget(QFrame):
                 header_status, header_tone = "等待日志", "running"
             elif phase == 0:
                 header_tone = "running"
+        summary_failed = status in ("汇总失败", "汇总协议失败", "汇总已取消")
+        if summary_failed or "失败" in status or status in ("已取消", "后续动作已取消", "异常中止", "中断待核对"):
+            header_status, header_tone = status, "failed"
+        elif phase == 4:
+            needs_review = (not self.results.panel.isHidden() and not self.results.alert.isHidden()
+                            or account_progress is not None and (account_progress.mismatch
+                                or account_progress.limited or account_progress.unavailable))
+            if needs_review:
+                header_status, header_tone = f"{status} · 待核对", "warning"
+            else:
+                header_tone = "completed"
+        elif status in ("等待汇总", "等待资源", "后续动作未启动", "后续动作待核对", "正在结束队列"):
+            header_tone = "warning"
+        elif status == "结果汇总中" and not header_tone:
+            header_tone = "running"
         self._state(self.status, "queueStatus", header_tone)
         self._refresh_status_theme()
         self.status.setText(header_status)
@@ -613,29 +731,66 @@ class QueueMonitorWidget(QFrame):
         self.description.setText(description)
         self.position.setText(position)
         finished = phase == 4
-        subs = ["在下载器窗口查看详情", "复核当前任务结果",
-                "在黑框按键后继续" if keep_console else "本次未启用",
-                ("未启用，已跳过" if finished else "未启用") if state.disabled else "按每批 / 整队策略执行",
-                "队列完成"]
+        subs = ["查看下载窗口" if phase == 0 else "账号处理", "复核当前任务结果",
+                "按任意键继续" if keep_console else "本次未启用",
+                ("未启用，已跳过" if finished else "未启用") if state.disabled else "按所选策略执行",
+                "队列完成" if finished else "等待队列收尾"]
+        if summary_failed or status in ("等待汇总", "结果汇总中", "结果已汇总"):
+            subs[1] = status
+        if header_tone == "failed":
+            subs[4] = status
+        if phase == 3 and not state.disabled:
+            subs[3] = status
+            if state.terminal:
+                subs[4] = "队列未完成"
+        if timing and timing.rows and timing.current.review_start is not None:
+            subs[2] = "已结束等待" if timing.current.review_end is not None else "按任意键继续"
+        elif timing and timing.rows and keep_console and (phase > 2 or timing.end is not None):
+            subs[2] = "等待时长未确认"
         for i, (frame, dot, sub) in enumerate(self.flow_nodes):
             skipped = (i == 2 and not keep_console) or (i == 3 and state.disabled)
             kind = "disabled" if skipped else "completed" if phase > i or finished else "running" if phase == i else "waiting"
-            if i == 3 and not skipped and "失败" in status:
+            if status in ("已取消", "异常中止", "中断待核对") and phase == -1:
+                if i == 0:
+                    kind = "failed"
+                    subs[i] = status
+                elif not skipped and i < 4:
+                    subs[i] = "已汇总" if i == 1 and timing and timing.summary is not None else "已停止"
+                    kind = "completed" if subs[i] == "已汇总" else "waiting"
+            elif summary_failed:
+                if i == 0:
+                    kind = "completed"
+                elif i == 1:
+                    kind = "failed"
+                elif not skipped:
+                    kind = "waiting"
+                    if i < 4:
+                        subs[i] = "未执行"
+            elif i == 1 and status == "等待汇总":
+                kind = "waiting"
+            elif i == 1 and status == "结果已汇总":
+                kind = "completed"
+            elif i == 3 and not skipped and "失败" in status:
                 kind = "failed"
+            elif i == 3 and not skipped and phase == 3 and (state.terminal or status in ("等待资源", "后续处理待执行")):
+                kind = "waiting"
             if account_interrupted and i == 0:
                 kind = "failed"
             self._state(frame, "queueFlow", kind)
             self._state(dot, "queueMark", kind)
-            self._mark(dot, "—" if skipped else "✓" if kind == "completed" else "!" if account_interrupted and i == 0 else str(i + 1))
+            self._mark(dot, "—" if skipped else "✓" if kind == "completed" else "!" if kind == "failed" else str(i + 1))
             sub.setText("账号处理已中断" if account_interrupted and i == 0 else
                         "未执行" if account_interrupted and not skipped else subs[i])
+            # Reserve the actual wrapped height before laying out the next band.
+            frame.setMinimumHeight(frame.layout().totalHeightForWidth(frame.width()))
         for index, (key, (dot, label)) in enumerate(self.stage_labels.items()):
             value = state.states[key]
-            self._mark(dot, "✓" if value == "completed" else "!" if value == "failed" else
-                       str(index + 1) if value in ("waiting", "running") else "—")
-            self._state(dot, "queueMark", value)
+            tone = {"empty": "completed", "review": "failed", "resource_wait": "waiting"}.get(value, value)
+            self._mark(dot, "✓" if tone == "completed" else "!" if tone == "failed" else
+                       str(index + 1) if tone in ("waiting", "running") else "—")
+            self._state(dot, "queueMark", tone)
             label.setText(STATE_LABELS[value])
-            self._state(label, "queueStatus", value)
+            self._state(label, "queueStatus", tone)
         self.post_scope.setText("未启用，已跳过" if state.disabled and finished else
                                 "本次后续处理未启用" if state.disabled else
                                 "本轮：每个任务完成后" if state.scope and state.scope.timing == "batch" else
@@ -648,6 +803,8 @@ class QueueMonitorWidget(QFrame):
             self.notice.setText("黑框保留等待人工查看；在下载器黑框按任意键后继续。")
         elif shutdown_seconds is not None:
             self.countdown_remaining.setText(f"剩余 {shutdown_seconds} 秒")
+        # Flow labels can change the row height after the progress card was measured.
+        self.account_progress._sync_progress_height()
 
 
 class _QueueColumns(QObject):
@@ -1047,8 +1204,8 @@ def build_queue_page(owner, *, task_list_factory) -> QWidget:
     form.addRow("结果查看", owner.queue_pause_console)
     form.addRow("队列控制", owner.queue_pause_button)
     form.addRow("终止任务", owner.queue_cancel_button)
-    owner.queue_elapsed_label = QLabel("本次队列耗时：未开始")
-    owner.task_elapsed_label = QLabel("当前任务耗时：未开始")
+    owner.queue_elapsed_label = QLabel("本次队列总时长：未开始")
+    owner.task_elapsed_label = QLabel("本任务下载用时：未开始")
     form.addRow("耗时统计", owner.queue_elapsed_label)
     form.addRow("", owner.task_elapsed_label)
     form.addRow("完成后动作", owner.queue_shutdown)

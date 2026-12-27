@@ -52,8 +52,16 @@ def build_account_task_page(owner) -> QWidget:
     owner.task_name_hint.setWordWrap(True)
     owner.task_earliest_mode = owner._earliest_combo()
     owner.task_earliest_value = QLineEdit()
-    owner.task_earliest_value.setPlaceholderText("例如 7、2026-01-01；清空模式无需填写")
-    owner.task_smart_private = QCheckBox("智能跳过近期已确认私密账号")
+    owner.task_earliest_value.setPlaceholderText("正整数天数或 YYYY/MM/DD，例如 7 或 2026/11/16")
+    owner.task_earliest_value.setAccessibleName("任务最早日期值，正整数天数或 YYYY/MM/DD")
+    owner.task_date_error = ContentSizedLabel("", form_box, height_owner=form_box)
+    owner.task_date_error.setObjectName("taskDateError")
+    owner.task_date_error.setWordWrap(True)
+    owner.task_date_error.setAccessibleName("最早日期校验提示")
+    owner.task_date_error.hide()
+    owner.task_earliest_value.textChanged.connect(owner.task_date_error.hide)
+    owner.task_earliest_mode.currentIndexChanged.connect(owner.task_date_error.hide)
+    owner.task_smart_private = QCheckBox("智能跳过近期有明确私密提示的账号")
     owner.task_smart_private.setToolTip(
         "扫描最近有效期内全部可解析任务日志，只跳过日志中明确记为“私密账号”的 "
         "A 编号；旧日志未列出的账号及错误/中断/未开始状态不会被猜测。创建前会预览"
@@ -81,6 +89,7 @@ def build_account_task_page(owner) -> QWidget:
     form.addRow("", owner.task_name_hint)
     form.addRow("earliest 处理", owner.task_earliest_mode)
     form.addRow("earliest 值", owner.task_earliest_value)
+    form.addRow("", owner.task_date_error)
     form.addRow("私密账号智能跳过", owner.task_smart_private)
     form.addRow("私密参考期限（天）", owner.task_private_days)
     form.addRow("结果查看", owner.task_pause_console)
@@ -115,7 +124,8 @@ def build_account_task_page(owner) -> QWidget:
     owner.master_expression.setPlaceholderText('例如：A1,A10-A99,A879')
     owner.master_earliest_mode = owner._earliest_combo()
     owner.master_earliest_value = QLineEdit()
-    owner.master_earliest_value.setPlaceholderText('例如7或2026-01-01；清空时写入空字符串')
+    owner.master_earliest_value.setPlaceholderText('如 7 或 2026/11/16')
+    owner.master_earliest_value.setAccessibleName("主档最早日期值，正整数天数或 YYYY/MM/DD")
     fields = QGridLayout()
     for column, (label, control) in enumerate((
         ('账号表达式', owner.master_expression), ('earliest 处理', owner.master_earliest_mode),

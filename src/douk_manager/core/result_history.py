@@ -7,7 +7,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping
 
-from douk_manager.core.download_summary import AccountStatus, NativeLogSegment
+from douk_manager.core.download_summary import AccountStatus, NativeLogSegment, parse_account_note
 from douk_manager.operation import OperationContext, OperationProgress
 
 
@@ -23,6 +23,7 @@ class AccountHistoryRow:
     a_number: int
     status: AccountStatus | str
     completed_with_anomaly: bool = False
+    work_note: str = ""
 
 
 @dataclass(frozen=True)
@@ -74,15 +75,23 @@ class PrivateReferenceDecision:
     a_number: int
     category: str
     row: AccountHistoryRow | None = None
+    newer_uncertain: AccountHistoryRow | None = None
+    expires_at: datetime | None = None
 
     @property
     def source_text(self) -> str:
         if self.row is None:
             return "无可用历史记录"
-        return (
+        text = (
             f"{self.row.ended_at:%Y-%m-%d %H:%M:%S} / "
             f"{self.row.task_template} / {self.row.task_log.name}"
         )
+        if self.expires_at:
+            text += f" · 参考至 {self.expires_at:%Y-%m-%d %H:%M:%S}"
+        if self.newer_uncertain:
+            text += (f" · 随后在 {self.newer_uncertain.ended_at:%Y-%m-%d %H:%M:%S}"
+                     " 有异常或未完成记录，未延长参考期")
+        return text
 
 
 _DATE_IN_FILENAME = re.compile(
@@ -381,7 +390,15 @@ class ResultHistoryService:
             else:
                 category = "no_record"
                 row = None
-            decisions.append(PrivateReferenceDecision(number, category, row))
+            newer = expiry = None
+            if category == "recent_private":
+                if uncertain and uncertain.ended_at > row.ended_at:
+                    newer = uncertain
+                try:
+                    expiry = row.ended_at + timedelta(days=validity_days)
+                except OverflowError:
+                    expiry = None
+            decisions.append(PrivateReferenceDecision(number, category, row, newer, expiry))
         return tuple(decisions)
 
     @staticmethod
@@ -396,7 +413,9 @@ class ResultHistoryService:
         reliable = False
         explicit_unreliable_marker = False
         details_complete_marker = False
+        incomplete_mapping = False
         number_map: dict[int, AccountStatus | str] = {}
+        notes: dict[int, str] = {}
         anomaly_numbers: set[int] = set()
         native_log_segments: list[NativeLogSegment] = []
         in_summary = False
@@ -411,6 +430,9 @@ class ResultHistoryService:
                 if line == "【下载账号汇总】":
                     in_summary = True
                     number_map.clear()
+                    notes.clear()
+                    details_complete_marker = False
+                    incomplete_mapping = False
                     anomaly_numbers.clear()
                     native_log_segments.clear()
                     reliable = False
@@ -436,6 +458,11 @@ class ResultHistoryService:
                     explicit_unreliable_marker = True
                 elif line.startswith("账号明细版本："):
                     details_complete_marker = line.endswith("1")
+                elif (line.startswith(("实际开始：至少", "实际开始：未确认"))
+                      or re.fullmatch(r"(?:身份待核对|统计冲突待核对)：[1-9][0-9]*", line)):
+                    incomplete_mapping = True
+                elif note := parse_account_note(line):
+                    notes[note[0]] = note[1]
                 elif line.startswith("附加状态：异常后完成（"):
                     anomaly_numbers.update(_numbers_from_line(line))
                 else:
@@ -467,6 +494,7 @@ class ResultHistoryService:
                 a_number=number,
                 status=status,
                 completed_with_anomaly=number in anomaly_numbers,
+                work_note=notes.get(number, ""),
             )
             for number, status in sorted(number_map.items())
         )
@@ -478,7 +506,7 @@ class ResultHistoryService:
             complete=complete,
             reliable=reliable,
             account_rows=rows,
-            details_complete=details_complete_marker,
+            details_complete=details_complete_marker and not incomplete_mapping,
             native_log_segments=tuple(native_log_segments),
         )
 

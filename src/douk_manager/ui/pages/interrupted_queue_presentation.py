@@ -285,6 +285,8 @@ def date_input_error(value):
     """Explain calendar input only; never infer an account's publication history."""
     import re
     from ...core.resume_dates import explicit_date
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        return "日期格式无效，请改为 " + value.replace("-", "/") + "（YYYY/MM/DD）。"
     if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}/[0-9]{2}/[0-9]{2}", value):
         return "日期格式无效，请按 YYYY/MM/DD 填写，例如 2026/11/01。"
     if not explicit_date(value):

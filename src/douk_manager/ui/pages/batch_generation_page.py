@@ -38,7 +38,8 @@ def build_batch_generation_page(owner: MainWindow) -> QWidget:
         spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
     owner.batch_earliest_mode = owner._earliest_combo()
     owner.batch_earliest_value = QLineEdit()
-    owner.batch_earliest_value.setPlaceholderText("可为所有生成任务设置同一个 earliest")
+    owner.batch_earliest_value.setPlaceholderText("正整数天数或 YYYY/MM/DD，例如 7 或 2026/11/16")
+    owner.batch_earliest_value.setAccessibleName("批次最早日期值，正整数天数或 YYYY/MM/DD")
     form.addRow("开始编号 A", owner.batch_start)
     form.addRow("结束编号 A", owner.batch_end)
     form.addRow("每批账号数", owner.batch_size)
@@ -56,5 +57,9 @@ def build_batch_generation_page(owner: MainWindow) -> QWidget:
     layout.addLayout(button_row)
     owner.batch_output = QTextEdit()
     owner.batch_output.setReadOnly(True)
+    if hasattr(owner, "_preview_batch_dates"):
+        for field in (owner.batch_start, owner.batch_end, owner.batch_size, owner.batch_earliest_value):
+            field.editingFinished.connect(owner._preview_batch_dates)
+        owner.batch_earliest_mode.activated.connect(owner._preview_batch_dates)
     layout.addWidget(owner.batch_output, 1)
     return page
