@@ -4,6 +4,7 @@ import inspect
 import os
 import tempfile
 import threading
+import time
 import unittest
 import weakref
 from dataclasses import FrozenInstanceError, is_dataclass
@@ -550,6 +551,24 @@ class MainWindowBackgroundBindingTests(unittest.TestCase):
             refresh_targets=("runtime_status",),
             dynamic_cancellation=True,
         )
+
+        def wait_for_removal() -> None:
+            # A fixed number of event polls can finish before the worker is scheduled.
+            deadline = time.monotonic() + 4
+            while coordinator.has_active_tasks() or coordinator.findChildren(QThread):
+                if time.monotonic() >= deadline:
+                    self.fail("Timed out waiting for task removal and QThread deletion")
+                app.processEvents()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                time.sleep(0.001)
+
+        def cleanup() -> None:
+            release_diagnostic.set()
+            wait_for_removal()
+            dispose_test_coordinator(app, coordinator)
+            window.coordinator = None
+
+        self.addCleanup(cleanup)
         submitted_parent = MainWindow._submit_background(
             window,
             parent_spec,
@@ -559,15 +578,7 @@ class MainWindowBackgroundBindingTests(unittest.TestCase):
         self.assertIsNotNone(submitted_parent)
         parent_task_id.append(submitted_parent)
 
-        for _ in range(2000):
-            app.processEvents()
-            if not coordinator.has_active_tasks():
-                break
-        for _ in range(2000):
-            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-            app.processEvents()
-            if not coordinator.findChildren(QThread):
-                break
+        wait_for_removal()
 
         self.assertEqual(admission_state, [(True, False, True)])
         self.assertEqual(len(diagnostic_task_id), 1)
@@ -583,8 +594,6 @@ class MainWindowBackgroundBindingTests(unittest.TestCase):
         self.assertEqual(window._background_bindings, {})
         self.assertEqual(window._background_pending, {})
         self.assertFalse(coordinator.findChildren(QThread))
-        dispose_test_coordinator(app, coordinator)
-        window.coordinator = None
 
     def test_failure_cancel_and_request_cancel_are_dispatched(self) -> None:
         window = self._window()

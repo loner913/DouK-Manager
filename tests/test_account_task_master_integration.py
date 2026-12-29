@@ -2,9 +2,10 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 from douk_manager.background import TaskState
+from douk_manager.core.engine import ENGINE_MODE_BATCH
 from douk_manager.core.settings_tasks import EarliestRule, MasterEarliestResult
 from douk_manager.core.task_naming import quick_task_name
 from douk_manager.startup import StartupState
@@ -34,19 +35,36 @@ class AccountTaskMasterIntegrationTests(unittest.TestCase):
             window.task_smart_private.setChecked(False)
             before = paths.master_settings.read_bytes()
             active_before = paths.active_settings.read_bytes()
-            fake_run = SimpleNamespace(process=SimpleNamespace(pid=12345))
+            engine_service = window.controller.engine
+            fake_run = SimpleNamespace(
+                process=SimpleNamespace(pid=12345), task_log=paths.logs / 'synthetic.log',
+                running=True, mode=ENGINE_MODE_BATCH,
+            )
+            templates = []
+
+            def start(pause_after_exit, *, task_template):
+                # The launch worker hands ownership back through engine.current.
+                engine_service.current = fake_run
+                return fake_run
+
             def create(expression, rule, persist_master, name, activate, excluded):
                 self.assertFalse(persist_master)
                 self.assertEqual(excluded, ())
-                return service.create_task(expression, task_earliest=rule,
+                result = service.create_task(expression, task_earliest=rule,
                     persist_master_earliest=persist_master, task_name=name, activate=activate)
+                templates.append(result.task_path)
+                return result
+
+            # Keep the engine stub installed during window teardown even if an assertion fails.
+            engine = self.enterContext(patch.object(window.controller, 'start_current_download', side_effect=start))
             with patch.object(window, '_run', side_effect=lambda action, _output: action()), \
                     patch.object(window, '_queue_state_locked', return_value=False), \
                     patch.object(window, '_mark_download_started') as started, \
                     patch.object(window.controller, 'paths', paths), \
                     patch.object(window.controller, 'preview_selection', side_effect=service.preview) as selection, \
                     patch.object(window.controller, 'create_task', side_effect=create) as created, \
-                    patch.object(window.controller, 'start_current_download', return_value=fake_run) as engine:
+                    patch.object(engine_service, 'current', None), \
+                    patch.object(window.controller, 'bind_started_run') as bound:
                 window.task_form_buttons[0].click()
                 selection.assert_called_once_with('A4,A5')
                 self.assertEqual(list(paths.tasks.iterdir()), [])
@@ -57,16 +75,23 @@ class AccountTaskMasterIntegrationTests(unittest.TestCase):
                 self.assertEqual(len(list(paths.tasks.glob('*.json'))), 2)
                 self.assertNotEqual(paths.active_settings.read_bytes(), active_before)
                 engine.assert_not_called()
-                window.task_form_buttons[3].click()
-                self.assertEqual(len(list(paths.tasks.glob('*.json'))), 3)
-                self.assertEqual(created.call_count, 3)
-                engine.assert_called_once()
-                self.assertTrue(engine.call_args.args[0])
-                started.assert_called_once_with(fake_run)
-                self.assertEqual(paths.master_settings.read_bytes(), before)
-                self.assertEqual(window.task_name.text(), 'manual synthetic task')
-                window.queue_active = False
-                window.queue_current = None
+                try:
+                    window.task_form_buttons[3].click()
+                    # Wait for launch and the removal callback before inspecting the handoff.
+                    settle(window)
+                    self.assertIsNone(window._launch)
+                    self.assertEqual(len(list(paths.tasks.glob('*.json'))), 3)
+                    self.assertEqual(created.call_count, 3)
+                    engine.assert_called_once_with(True, task_template=templates[-1])
+                    bound.assert_called_once_with(fake_run, ANY)
+                    started.assert_called_once_with(fake_run, bound=True)
+                    self.assertIs(window.queue_current, fake_run)
+                    self.assertEqual(paths.master_settings.read_bytes(), before)
+                    self.assertEqual(window.task_name.text(), 'manual synthetic task')
+                finally:
+                    window.queue_active = False
+                    window.queue_current = None
+                    window.controller.release_download_lifecycle()
 
     def test_original_gate_respects_new_card_preview_mode_busy_and_startup_states(self):
         from dataclasses import replace
