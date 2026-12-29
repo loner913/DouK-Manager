@@ -3,12 +3,60 @@
 import faulthandler
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
 
 
 _GITHUB_ACTIONS = os.environ.get("GITHUB_ACTIONS") == "true"
+# These recovery tests have stalled in a shared Qt event loop. Run each
+# once with a fresh QApplication, before starting the rest of the CI suite.
+_RECOVERY_CLASS = "test_queue_interruption_integration.ResumeExitCoordinatorTests"
+_CI_ISOLATED = (
+    f"{_RECOVERY_CLASS}.test_abnormal_exit_summary_failure_recovers_before_cleanup_and_closes",
+    f"{_RECOVERY_CLASS}.test_summary_removal_during_running_cancel_waits_for_recovery",
+)
+
+
+def _cases(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from _cases(test)
+        else:
+            yield test
+
+
+def _partition_ci_suite(suite: unittest.TestSuite) -> unittest.TestSuite:
+    remaining = unittest.TestSuite()
+    found = []
+    for test in _cases(suite):
+        if test.id() in _CI_ISOLATED:
+            found.append(test.id())
+        else:
+            remaining.addTest(test)
+    if sorted(found) != sorted(_CI_ISOLATED):
+        raise RuntimeError(f"Expected each isolated test exactly once, discovered {found!r}")
+    return remaining
+
+
+def _run_ci_case(repo: Path, name: str) -> bool:
+    print(f"CI isolated test: {name}", flush=True)
+    try:
+        # Leave unittest and faulthandler stderr live. A clean exit without
+        # the runner's completion line must not count as a successful test.
+        child = subprocess.run(
+            [sys.executable, "-B", "-X", "utf8", "-X", "faulthandler", "-u", __file__, name],
+            cwd=repo, stdout=subprocess.PIPE, encoding="utf-8", errors="replace", timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        print(f"CI isolated test timed out after 120 seconds: {name}", file=sys.stderr)
+        return False
+    print(child.stdout, end="", flush=True)
+    if child.returncode or f"CI passed: {name}" not in child.stdout.splitlines():
+        print(f"CI isolated test failed (exit {child.returncode}): {name}", file=sys.stderr)
+        return False
+    return True
 
 
 class HeadlessTestResult(unittest.TextTestResult):
@@ -101,10 +149,31 @@ def main(test_names: list[str]) -> int:
     app = initialize_windows_qt(run / "qt-fonts") if sys.platform == "win32" else None
     loader = unittest.defaultTestLoader
     suite = loader.loadTestsFromNames(test_names) if test_names else loader.discover(os.fspath(tests))
+    isolated = _GITHUB_ACTIONS and len(test_names) == 1 and test_names[0] in _CI_ISOLATED
+    full_ci = _GITHUB_ACTIONS and not test_names
+    if full_ci:
+        suite = _partition_ci_suite(suite)
+        for name in _CI_ISOLATED:
+            if not _run_ci_case(repo, name):
+                return 1
+    elif isolated and [test.id() for test in _cases(suite)] != test_names:
+        raise RuntimeError(f"Isolated test did not resolve exactly: {test_names!r}")
+    expected = suite.countTestCases()
     result = unittest.TextTestRunner(verbosity=2, resultclass=HeadlessTestResult).run(suite)
     if app is not None:
         app.processEvents()
-    return 0 if result.testsRun and result.wasSuccessful() else 1
+    if not result.testsRun or not result.wasSuccessful():
+        return 1
+    if (full_ci or isolated) and result.testsRun != expected:
+        print(f"Incomplete CI suite: ran {result.testsRun} of {expected}", file=sys.stderr)
+        return 1
+    if isolated:
+        if result.skipped or result.expectedFailures:
+            return 1
+        print(f"CI passed: {test_names[0]}", flush=True)
+    elif full_ci:
+        print(f"CI total: {len(_CI_ISOLATED)} isolated + {result.testsRun} remaining", flush=True)
+    return 0
 
 
 if __name__ == "__main__":
