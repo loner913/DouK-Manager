@@ -46,11 +46,9 @@ def profile_identity_token(raw_url: str) -> str | None:
 def log_identity_tokens(line: str) -> tuple[str, ...]:
     """Extract stable IDs from one log line and discard their raw values."""
 
-    stable_ids = {
-        match.group(1)
-        for pattern in (_LOG_FIELD_ID, _ENGINE_INFO_FAILURE_ID)
-        for match in pattern.finditer(line)
-    }
+    stable_ids = {match.group(1) for match in _LOG_FIELD_ID.finditer(line)}
+    if "获取账号信息失败" in line:
+        stable_ids.update(match.group(1) for match in _ENGINE_INFO_FAILURE_ID.finditer(line))
     return tuple(sorted(identity_token(stable_id) for stable_id in stable_ids))
 
 

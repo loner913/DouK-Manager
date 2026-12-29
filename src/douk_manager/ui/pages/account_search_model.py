@@ -37,18 +37,25 @@ class AccountSearchModel(AccountAuditTableModel):
     def refresh_master(self, path):
         """Explicit entry/manual refresh only. No log scan, repair or watcher."""
         try:
-            directory = DirectoryIdentity.capture(path.parent, path.parent)
+            parent = path.parent
+            directory = DirectoryIdentity.capture(parent, parent)
             identity = FileIdentity.capture(directory, path)
             raw = path.read_bytes()
+            version = sha256(raw).hexdigest()
+            if not self.read_error and version == self.master_version:
+                # A matching digest can reuse the rows, never the path identity.
+                if not identity.is_current(parent, parent):
+                    raise ValueError("主档读取期间变化")
+                return False
             doc = json.loads(raw.decode("utf-8-sig"))
             if not isinstance(doc, dict) or not isinstance(doc.get("accounts_urls"), list):
                 raise ValueError("主档缺少 accounts_urls 数组")
-            if not identity.is_current(path.parent, path.parent):
+            if not identity.is_current(parent, parent):
                 raise ValueError("主档读取期间变化")
             rows = tuple(MasterRow(i, str(value.get("mark", "")), str(value.get("url", "")),
                                    value.get("enable", True) is not False)
                          for i, value in enumerate(doc["accounts_urls"], 1) if isinstance(value, dict))
-            version, error = sha256(raw).hexdigest(), ""
+            error = ""
         except (OSError, ValueError, RuntimeError) as exc:
             rows, version, error = (), None, f"主档不可读／无效：{exc}"
         changed = version != self.master_version or error != self.read_error

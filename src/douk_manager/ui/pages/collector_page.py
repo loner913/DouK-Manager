@@ -16,6 +16,7 @@ from shiboken6 import isValid
 from ...activity_reasons import GateReason
 from ...startup import StartupState
 from ..icons import vector_icon
+from ..label_updates import set_label_text
 from .collector_presentation import project_receipt, project_service
 
 
@@ -113,6 +114,7 @@ class CollectorPagePresenter(QObject):
         self._binding = None
         self._manual_check = None
         self._last_receipt_view = None
+        self._icon_color = None
         self._retained_items = list(items)
         self._watcher = QFileSystemWatcher(self)
         self._read_timer = QTimer(self)
@@ -469,13 +471,13 @@ class CollectorPagePresenter(QObject):
             resources.update(binding.spec.resource_keys)
             types.append(binding.spec.task_type)
         view = project_service(value, state, busy_resources=resources, busy_types=types, check=self._manual_check)
-        self.service_title.setText(view["title"])
-        self.service_description.setText(view["description"])
-        self.service_badge.setText(view["badge"])
+        set_label_text(self.service_title, view["title"])
+        set_label_text(self.service_description, view["description"])
+        set_label_text(self.service_badge, view["badge"])
         _property(self.service_badge, "collectorTone", view["tone"])
-        self.health.setText(view["health"])
-        self.migration_hint.setText(view["migration_hint"])
-        self.notice.setText(view["notice"])
+        set_label_text(self.health, view["health"])
+        set_label_text(self.migration_hint, view["migration_hint"])
+        set_label_text(self.notice, view["notice"])
         self.notice.setVisible(bool(view["notice"]))
         for button, key, reason in ((self.start, "start", "当前服务状态、正式数据或相关资源不允许启动。"),
                                     (self.stop, "stop", "当前没有可停止的空闲受管采集服务。"),
@@ -486,8 +488,11 @@ class CollectorPagePresenter(QObject):
         _property(self.stop, "legacyRole", "secondary")
         owner._set_activity_gate(self.log, state != "CLOSING", GateReason("管理器正在关闭。", "请等待关闭完成。"))
         color = self.page.palette().color(QPalette.ColorRole.WindowText).name()
-        for button, icon in ((self.open_data, "folder"), (self.open_inbox, "image"), (self.export, "download"), (self.check, "refresh"), (self.log, "clipboard")):
-            button.setIcon(vector_icon(icon, color=color, size=16))
+        if color != self._icon_color:
+            for button, icon in ((self.open_data, "folder"), (self.open_inbox, "image"),
+                                 (self.export, "download"), (self.check, "refresh"), (self.log, "clipboard")):
+                button.setIcon(vector_icon(icon, color=color, size=16))
+            self._icon_color = color
         receipt = value.get("receipt")
         self.render_receipt(receipt if isinstance(receipt, dict) else dict(latest=None, problem=""))
 

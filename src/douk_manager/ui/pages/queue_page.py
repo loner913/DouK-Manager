@@ -6,6 +6,7 @@ from html import escape
 from ...core.download_progress import DownloadProgressSnapshot
 from ...ui_state import QueueResultViewPreference
 from ..theme.tokens import PageColors
+from ..label_updates import set_label_text
 from ..widgets.buttons import declare_button_role
 from PySide6.QtCore import QEvent, QObject, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPalette, QPen, QPixmap
@@ -292,7 +293,7 @@ class AccountProgressWidget(QFrame):
         if self._snapshot is not None:
             self.render_progress(self._snapshot, stage=self._stage)
 
-    def render_progress(self, snapshot: DownloadProgressSnapshot | None, *, now=None, stage=""):
+    def render_progress(self, snapshot: DownloadProgressSnapshot | None, *, now=None, stage="", sync_height=True):
         self._snapshot = snapshot
         self._stage = stage
         self.setVisible(snapshot is not None)
@@ -387,6 +388,8 @@ class AccountProgressWidget(QFrame):
         self.help.setText("下载引擎日志反映引擎输出，下方队列日志记录管理器事件。完成处理不等于下载成功。"
                           if not s.mismatch else "对账异常不增删任务，也不自动取消当前下载。")
         self._apply_progress_theme(tone)
+        if sync_height:
+            self._sync_progress_height()
 
     def _apply_progress_theme(self, tone):
         from ..theme.tokens import LIGHT_THEME
@@ -402,8 +405,11 @@ class AccountProgressWidget(QFrame):
             "info": (p.primary_on_selected if dark else p.primary_fg,
                      PageColors.INFORMATION_BACKGROUND_DARK if dark else PageColors.INFORMATION_BACKGROUND_LIGHT),
         }[tone]
-        self.notice_icon.setPixmap(vector_icon("check" if tone == "success" else "info", color=foreground, size=22).pixmap(22, 22))
-        self.setStyleSheet(f'''
+        icon_key = (tone, foreground)
+        if getattr(self, "_notice_icon_key", None) != icon_key:
+            self.notice_icon.setPixmap(vector_icon("check" if tone == "success" else "info", color=foreground, size=22).pixmap(22, 22))
+            self._notice_icon_key = icon_key
+        style = f'''
 QFrame#accountProgressPanel {{ background:{p.surface};border:1px solid {p.border};border-radius:10px; }}
 QFrame#accountProgressPanel QLabel {{ background:transparent;border:none;color:{p.text_primary};font-size:14px; }}
 QFrame#accountProgressPanel QLabel[queueText="muted"] {{ color:{p.text_secondary};font-size:13px; }}
@@ -415,13 +421,14 @@ QFrame#accountProgressPanel QProgressBar::chunk {{ background:{p.primary};border
 QFrame#accountProgressPanel QFrame#accountProgressNotice {{ background:{background};border:1px solid {p.border};border-radius:8px; }}
 QFrame#accountProgressPanel QFrame#accountProgressNotice QLabel {{ color:{foreground}; }}
 QFrame#accountProgressPanel QFrame#accountProgressNotice QLabel[queueText="notice"] {{ padding:0; }}
-''')
+'''
+        if self.styleSheet() != style:
+            self.setStyleSheet(style)
         line_height = self.notice_text.fontMetrics().lineSpacing()
         inset = max(0, (self.notice_icon.height() - line_height) // 2)
         self.notice_text.setContentsMargins(0, inset, 0, inset)
         if self.notice_text.isVisible():
             self.notice_text.sync_content_geometry()
-        self._sync_progress_height()
 
 
 class QueueMonitorWidget(QFrame):
@@ -639,23 +646,29 @@ class QueueMonitorWidget(QFrame):
 
     def _refresh_status_theme(self, *_args):
         if self.status.property("queueStatus") != "warning":
-            self.status.setStyleSheet("")
+            if self.status.styleSheet():
+                self.status.setStyleSheet("")
             return
         theme = getattr(self.owner, "_modern_theme", None)
         dark = getattr(getattr(theme, "mode", None), "value", "") == "dark"
         foreground = PageColors.WARNING_DARK_TEXT if dark else PageColors.WARNING_TEXT
         background = PageColors.WARNING_BACKGROUND_DARK if dark else PageColors.WARNING_BACKGROUND_LIGHT
-        self.status.setStyleSheet(f"color: {foreground}; background-color: {background};")
+        style = f"color: {foreground}; background-color: {background};"
+        if self.status.styleSheet() != style:
+            self.status.setStyleSheet(style)
 
     def _mark(self, label, text):
         if text != "✓":
-            label.clear()
-            label.setText(text)
+            if label.text() != text:
+                label.setText(text)
             return
         # Match the accepted tick without relying on optional symbol fonts.
         dark = getattr(getattr(self.owner, "_modern_theme", None), "mode", None)
         color = QColor(PageColors.SUCCESS_DARK_TEXT if getattr(dark, "value", "") == "dark" else PageColors.SUCCESS_TEXT)
         size = max(12, label.width() - 4)
+        signature = (size, color.rgba())
+        if getattr(label, "_queue_tick", None) == signature and not label.pixmap().isNull():
+            return
         pixmap = QPixmap(size, size)
         pixmap.fill(Qt.GlobalColor.transparent)
         painter = QPainter(pixmap)
@@ -666,6 +679,7 @@ class QueueMonitorWidget(QFrame):
         painter.drawLine(8, 14, 16, 5)
         painter.end()
         label.setPixmap(pixmap)
+        label._queue_tick = signature
 
     def render(self, state, *, phase=-1, status="尚未启动", current="尚未启动队列",
                description="", position="", keep_console=True, shutdown_seconds=None, account_progress=None):
@@ -679,8 +693,9 @@ class QueueMonitorWidget(QFrame):
         now = time.monotonic()
         timing = getattr(self.owner, "_queue_timing", None)
         stage = status if phase > 0 or (timing and timing.end is not None) or status in ("等待下一模板", "队列已暂停") else ""
-        self.account_progress.render_progress(account_progress, now=now, stage=stage)
-        self.results.refresh(timing, account_progress, status, getattr(self.owner, "_queue_monitor_total", 0), now)
+        self.account_progress.render_progress(account_progress, now=now, stage=stage, sync_height=False)
+        self.results.refresh(timing, account_progress, status, getattr(self.owner, "_queue_monitor_total", 0), now,
+                             sync_monitor=False)
         if timing and timing.rows and timing.current.stopped is not None:
             keep_console = timing.current.review_enabled
         header_status = status
@@ -724,12 +739,12 @@ class QueueMonitorWidget(QFrame):
             header_tone = "running"
         self._state(self.status, "queueStatus", header_tone)
         self._refresh_status_theme()
-        self.status.setText(header_status)
+        set_label_text(self.status, header_status)
         if hasattr(self.owner, "queue_control_status"):
-            self.owner.queue_control_status.setText(status)
-        self.current.setText(current)
-        self.description.setText(description)
-        self.position.setText(position)
+            set_label_text(self.owner.queue_control_status, status)
+        set_label_text(self.current, current)
+        set_label_text(self.description, description)
+        set_label_text(self.position, position)
         finished = phase == 4
         subs = ["查看下载窗口" if phase == 0 else "账号处理", "复核当前任务结果",
                 "按任意键继续" if keep_console else "本次未启用",
@@ -779,8 +794,8 @@ class QueueMonitorWidget(QFrame):
             self._state(frame, "queueFlow", kind)
             self._state(dot, "queueMark", kind)
             self._mark(dot, "—" if skipped else "✓" if kind == "completed" else "!" if kind == "failed" else str(i + 1))
-            sub.setText("账号处理已中断" if account_interrupted and i == 0 else
-                        "未执行" if account_interrupted and not skipped else subs[i])
+            set_label_text(sub, "账号处理已中断" if account_interrupted and i == 0 else
+                           "未执行" if account_interrupted and not skipped else subs[i])
             # Reserve the actual wrapped height before laying out the next band.
             frame.setMinimumHeight(frame.layout().totalHeightForWidth(frame.width()))
         for index, (key, (dot, label)) in enumerate(self.stage_labels.items()):
@@ -789,7 +804,7 @@ class QueueMonitorWidget(QFrame):
             self._mark(dot, "✓" if tone == "completed" else "!" if tone == "failed" else
                        str(index + 1) if tone in ("waiting", "running") else "—")
             self._state(dot, "queueMark", tone)
-            label.setText(STATE_LABELS[value])
+            set_label_text(label, STATE_LABELS[value])
             self._state(label, "queueStatus", tone)
         self.post_scope.setText("未启用，已跳过" if state.disabled and finished else
                                 "本次后续处理未启用" if state.disabled else
@@ -803,7 +818,7 @@ class QueueMonitorWidget(QFrame):
             self.notice.setText("黑框保留等待人工查看；在下载器黑框按任意键后继续。")
         elif shutdown_seconds is not None:
             self.countdown_remaining.setText(f"剩余 {shutdown_seconds} 秒")
-        # Flow labels can change the row height after the progress card was measured.
+        # Layout the monitor after all three sections have their latest content.
         self.account_progress._sync_progress_height()
 
 

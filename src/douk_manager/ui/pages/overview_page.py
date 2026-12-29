@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from ..theme.tokens import PageColors
+from ..label_updates import set_style_property
 from ..widgets.buttons import declare_button_role
 import os
 from datetime import datetime, timedelta
@@ -1048,8 +1049,8 @@ class ModernOverviewPage(QWidget):
         model = getattr(self._host, "watchlist_model", None)
         if model is None or getattr(self._host, "_watchlist_snapshot", None) is None:
             self.watchlist_reminder_text.setText("观察提醒待加载")
-            self.watchlist_reminder_row.setProperty("reminderKind", "neutral")
-            self.watchlist_reminder_icon.setProperty("reminderKind", "neutral")
+            set_style_property(self.watchlist_reminder_row, "reminderKind", "neutral")
+            set_style_property(self.watchlist_reminder_icon, "reminderKind", "neutral")
             self.watchlist_reminder.setText("查看待处理")
             self.watchlist_reminder.setEnabled(False)
             return
@@ -1060,9 +1061,7 @@ class ModernOverviewPage(QWidget):
         urgent = summary["overdue"] or summary["recovery"]
         kind = "danger" if urgent else "warning" if summary["due"] else "neutral"
         for widget in (self.watchlist_reminder_row, self.watchlist_reminder_icon):
-            widget.setProperty("reminderKind", kind)
-            widget.style().unpolish(widget)
-            widget.style().polish(widget)
+            set_style_property(widget, "reminderKind", kind)
         due = int(summary["due"] or 0)
         self.watchlist_reminder.setText(f"查看待处理 {due}" if due else "查看待处理")
         self.watchlist_reminder.setEnabled(bool(due))
@@ -1131,27 +1130,24 @@ class ModernOverviewPage(QWidget):
         }
         text, kind = labels.get(state, ("状态未知", "info"))
         self.startup_badge.setText(text)
-        self.startup_badge.setProperty("startupKind", kind)
+        set_style_property(self.startup_badge, "startupKind", kind)
         self.startup_status_value.setText(getattr(state, "value", str(state)))
-        self.startup_status_value.setProperty("startupKind", kind)
+        set_style_property(self.startup_status_value, "startupKind", kind)
         self.startup_status_value.setToolTip(summary or text)
         self.startup_stage_value.setText(stage or "待检查")
         self.startup_stage_value.setToolTip(summary or text)
         self.startup_status_badge.setText(
             "就绪" if state is StartupState.READY else text
         )
-        self.startup_status_badge.setProperty("startupKind", kind)
+        set_style_property(self.startup_status_badge, "startupKind", kind)
         self.startup_summary_detail.setText(
             f"阶段：{'可读写' if state is StartupState.READY else stage or '待检查'} · "
             f"{summary or text}"
         )
         self.diagnostic_state_label.setText(getattr(state, "value", str(state)))
-        self.diagnostic_state_label.setProperty("startupKind", kind)
+        set_style_property(self.diagnostic_state_label, "startupKind", kind)
         self.diagnostic_stage_label.setText(stage or "待检查")
         self.diagnostic_summary_label.setText(summary or text)
-        for widget in (self.diagnostic_state_label, self.diagnostic_stage_label):
-            widget.style().unpolish(widget)
-            widget.style().polish(widget)
         self.startup_last_task.setText(
             "上次任务数据见下方结果" if state is StartupState.READY else "等待启动检查"
         )
@@ -1162,12 +1158,6 @@ class ModernOverviewPage(QWidget):
             self.startup_badge.setToolTip(tooltip)
         else:
             self.startup_badge.setToolTip(summary or text)
-        self.startup_badge.style().unpolish(self.startup_badge)
-        self.startup_badge.style().polish(self.startup_badge)
-        self.startup_status_badge.style().unpolish(self.startup_status_badge)
-        self.startup_status_badge.style().polish(self.startup_status_badge)
-        self.startup_status_value.style().unpolish(self.startup_status_value)
-        self.startup_status_value.style().polish(self.startup_status_value)
 
     def _refresh_runtime(self, host: Any) -> None:
         if getattr(host, "queue_active", False):

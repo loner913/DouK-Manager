@@ -16,7 +16,9 @@ from douk_manager.background import ClosePolicy, TaskSpec
 from douk_manager.core.download_diagnostics import Diagnosis, Source
 from douk_manager.core.download_summary import format_summary_for_task_log
 from douk_manager.queue_timing import QueueTiming
-from douk_manager.ui.pages.download_diagnostics import advice
+from douk_manager.ui.engine_style import DARK, LIGHT
+from douk_manager.ui.pages.download_diagnostics import DiagnosticPanel, advice
+from douk_manager.ui.theme.theme_manager import ThemeManager, ThemeMode
 from douk_manager.ui_messages import format_information
 from tests.test_download_diagnostics import sample, RETURN, OK, LIVE_OK
 from tests.test_overview_local_integration import overview_window, settle
@@ -97,6 +99,38 @@ class GuidanceTests(unittest.TestCase):
 
 
 class SessionTests(unittest.TestCase):
+    def test_diagnostic_style_is_reused_and_tracks_theme_and_outcome(self):
+        app = QApplication.instance() or QApplication([])
+        theme = ThemeManager()
+        panel = DiagnosticPanel(SimpleNamespace(_modern_theme=theme))
+        self.addCleanup(panel.close)
+        pending = Diagnosis("pending")
+        panel.render("run", 1, "模板", pending, advice(pending))
+
+        with patch.object(panel, "setStyleSheet", wraps=panel.setStyleSheet) as set_style:
+            running = Diagnosis("running")
+            panel.render("run", 1, "模板", running, advice(running))
+            self.assertIn("分析中", panel.badge.text())
+            succeeded = Diagnosis("done", attempted=2, succeeded=2)
+            panel.render("run", 1, "模板", succeeded, advice(succeeded))
+            set_style.assert_not_called()
+
+        success_cell, _, success_count = panel.values[1]
+        self.assertEqual(success_cell.objectName(), "diagok")
+        self.assertEqual(success_count.text(), "2")
+        self.assertIn(LIGHT.ok, success_count.styleSheet())
+        theme.set_mode(ThemeMode.DARK)
+        self.assertIn(DARK.ok, success_count.styleSheet())
+
+        failed = Diagnosis("done", attempted=2, failed=2)
+        panel.render("run", 1, "模板", failed, advice(failed))
+        self.assertIn("有下载失败", panel.badge.text())
+        self.assertIn(DARK.bad, panel.badge.styleSheet())
+        self.assertEqual(success_cell.objectName(), "diagmuted")
+        self.assertIn(DARK.muted, success_count.styleSheet())
+        self.assertEqual(panel.values[3][2].text(), "2")
+        app.processEvents()
+
     def test_live_download_has_matching_queue_and_dashboard_guidance(self):
         with overview_window(populate=False) as w:
             w.navigate_to_page_label("下载队列")

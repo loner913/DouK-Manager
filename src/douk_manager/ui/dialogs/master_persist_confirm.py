@@ -28,6 +28,7 @@ class ContentSizedLabel(QLabel):
         super().__init__(str(text), parent)
         self._content_owner = weakref.ref(height_owner) if height_owner is not None else None
         self._syncing_content = False
+        self._height_measurement = None
         if height_owner is not None:
             height_owner.installEventFilter(self)
         self.setWordWrap(True)
@@ -44,11 +45,23 @@ class ContentSizedLabel(QLabel):
         margins = self.contentsMargins()
         inset = 2 * self.margin()
         text_width = max(1, width - margins.left() - margins.right() - inset)
+        text = self.text()
+        key = (text_width, text, self.font(), self.logicalDpiX(), self.logicalDpiY(),
+               self.devicePixelRatioF())
+        # Cache just the last text measurement. Margins and owner constraints
+        # still need to be read on every layout request.
+        cached = getattr(self, '_height_measurement', None)
+        if cached is None or cached[0] != key:
+            cached = (key, self._measure_wrapped_height(text, text_width))
+            self._height_measurement = cached
+        return cached[1] + margins.top() + margins.bottom() + inset
+
+    def _measure_wrapped_height(self, text, text_width):
         metrics = self.fontMetrics()
         text_height = metrics.boundingRect(
-            QRect(0, 0, text_width, 16777215), Qt.TextFlag.TextWordWrap, self.text()
+            QRect(0, 0, text_width, 16777215), Qt.TextFlag.TextWordWrap, text
         ).height()
-        return max(metrics.lineSpacing(), text_height) + margins.top() + margins.bottom() + inset
+        return max(metrics.lineSpacing(), text_height)
 
     def sync_content_geometry(self):
         if getattr(self, '_syncing_content', False) or self.width() <= 0:
@@ -103,6 +116,9 @@ class ContentSizedLabel(QLabel):
         self.sync_content_geometry()
 
     def changeEvent(self, event):
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange,
+                            QEvent.Type.ApplicationFontChange):
+            self._height_measurement = None
         super().changeEvent(event)
         if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange) and self.isVisible():
             self.sync_content_geometry()

@@ -10,6 +10,7 @@ from types import MappingProxyType
 from typing import Iterable, Mapping
 
 from douk_manager.core.download_summary import NativeLogSegment
+from douk_manager.core.log_scan_budget import LogScanBudget
 
 
 LOG_STATS_SCHEMA = 1
@@ -303,6 +304,7 @@ class LogStatsLeakError(RuntimeError):
 def _scan_segments(segments, consume, *, context=None, max_lines=5_000_000,
                    max_bytes=512 * 1024 * 1024):
     """Visit complete lines inside owned slices. Do not retain or log their contents."""
+    scan_budget = LogScanBudget()
     lines = bytes_analysed = 0
     truncated = False
     truncate_reason = ""
@@ -365,6 +367,7 @@ def _scan_segments(segments, consume, *, context=None, max_lines=5_000_000,
             buffer = ""
             while remaining > 0:
                 _raise_if_cancelled(context)
+                scan_budget.checkpoint()
                 budget = max_bytes - bytes_analysed
                 if budget <= 0:
                     truncated = True
@@ -375,11 +378,13 @@ def _scan_segments(segments, consume, *, context=None, max_lines=5_000_000,
                     raise LogStatsReadError("原生日志在声明片段结束前提前结束。")
                 remaining -= len(chunk)
                 bytes_analysed += len(chunk)
-                decoded = decoder.decode(chunk, final=False)
-                buffer += decoded
-                while "\n" in buffer:
-                    line, buffer = buffer.split("\n", 1)
+                # Split once per chunk; the trailing partial line belongs
+                # to the next read. Preserve the unconsumed suffix at limits.
+                records = (buffer + decoder.decode(chunk, final=False)).split("\n")
+                buffer = records.pop()
+                for index, line in enumerate(records):
                     if lines >= max_lines:
+                        buffer = "\n".join([*records[index + 1:], buffer])
                         truncated = True
                         truncate_reason = "line_limit"
                         break
@@ -392,6 +397,7 @@ def _scan_segments(segments, consume, *, context=None, max_lines=5_000_000,
                     lines += 1
                     if lines % _CANCEL_LINE_INTERVAL == 0:
                         _raise_if_cancelled(context)
+                        scan_budget.checkpoint()
                 if "\ufffd" in buffer:
                     raise LogStatsReadError("原生日志包含无法解码的 UTF-8 编码。")
                 if len(buffer.encode("utf-8")) > _MAX_BUFFERED_LINE_SIZE:

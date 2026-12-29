@@ -140,9 +140,14 @@ class _StatusMenuRow(QFrame):
         state_text = self._STATE_LABELS.get(kind_value, "检查中")
         if value == "未运行" and kind is StatusKind.SUCCESS:
             state_text = "空闲"
+        if self.value.text() != value:
+            self.value.setText(value)
+        if self.state_text.text() == state_text and self.state.property("statusKind") == kind_value:
+            return
         self.state_text.setText(state_text)
-        self.value.setText(value)
         for widget in (self.state, self.state_text):
+            if widget.property("statusKind") == kind_value:
+                continue
             widget.setProperty("statusKind", kind_value)
             widget.style().unpolish(widget)
             widget.style().polish(widget)

@@ -5,11 +5,14 @@ import sqlite3
 import sys
 import threading
 import unittest
+import weakref
+from dataclasses import replace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEventLoop, QObject, QThread, QTimer
 from PySide6.QtWidgets import QApplication
+from douk_manager.operation import OperationProgress
 
 from douk_manager.background import (
     BackgroundTaskCoordinator,
@@ -324,6 +327,52 @@ class CoordinatorQtLifecycleTests(unittest.TestCase):
         timeout.stop()
         self.assertFalse(timed_out, "bounded Qt event loop timed out")
         self.assertTrue(condition())
+
+    def _check_dynamic_release(self, expected):
+        coordinator = BackgroundTaskCoordinator()
+        results, progress, removed = [], [], []
+        coordinator.task_settled.connect(lambda _id, _gen, state, _payload: results.append(state))
+        coordinator.task_progress.connect(lambda _id, _gen, item: progress.append(item.phase))
+        coordinator.task_removed.connect(removed.append)
+        gate = threading.Event()
+
+        def action(context):
+            context.report_progress(OperationProgress("working", "step"))
+            if not gate.wait(2):
+                raise TimeoutError()
+            context.raise_if_cancelled()
+            if expected is TaskState.FAILED:
+                raise ValueError("synthetic failure")
+            return True
+
+        task_id = coordinator.start(replace(make_spec(), dynamic_cancellation=True), 1, action)
+        record = coordinator._records[task_id]
+        worker = weakref.ref(record.worker)
+        context = weakref.ref(record.operation_context)
+        try:
+            self._run_until(lambda: bool(progress))
+            self.assertEqual(progress, ["working"])
+            self.assertIsNotNone(record.operation_context._progress_callback)
+            if expected is TaskState.CANCELLED:
+                self.assertTrue(coordinator.request_cancel(task_id))
+        finally:
+            gate.set()
+            self._run_until(lambda: bool(removed))
+        self.assertEqual(results, [expected])
+        self.assertEqual(removed, [task_id])
+        self.assertTrue(record.ready_for_removal)
+        self.assertIsNone(record.operation_context._progress_callback)
+        del record
+        self._run_until(lambda: worker() is None and context() is None)
+
+    def test_release_success(self):
+        self._check_dynamic_release(TaskState.SUCCEEDED)
+
+    def test_release_failure(self):
+        self._check_dynamic_release(TaskState.FAILED)
+
+    def test_release_cancellation(self):
+        self._check_dynamic_release(TaskState.CANCELLED)
 
     def test_real_qthread_settles_removes_and_destroys_worker_once(self) -> None:
         coordinator = BackgroundTaskCoordinator()

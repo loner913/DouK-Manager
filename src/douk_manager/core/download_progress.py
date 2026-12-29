@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .download_summary import _FILTERED_RE, _RUN_ANCHOR_RE, _START_RE
+from .log_scan_budget import LogScanBudget
 
 _TERMINAL = re.compile(r"^程序共处理\s*(\d+)\s*个账号[，,]\s*成功\s*(\d+)\s*个[，,]\s*失败\s*(\d+)\s*个")
 _DURATION = re.compile(r"[，,]\s*耗时\s*(\d{1,9})\s*分钟\s*([0-5]?\d)\s*秒")
@@ -152,7 +153,9 @@ class ProgressParser:
                 key = hashlib.sha256(text.encode("utf-8")).digest()
                 self._files.add(key)
                 self.value = replace(self.value, files=len(self._files))
-        self.value = replace(self.value, last_activity=now)
+        # A poll assigns the same timestamp to every line in its input.
+        if self.value.last_activity != now:
+            self.value = replace(self.value, last_activity=now)
 
 
 class _Cursor:
@@ -182,6 +185,7 @@ class ProgressSampler:
         if self.closed:
             return self.parser.value
         budget = _LIMIT
+        drain_budget = LogScanBudget() if drain else None
         had_readable = False
         try:
             root = self.directory.resolve()
@@ -226,6 +230,8 @@ class ProgressSampler:
                         handle.seek(cursor.offset)
                         remaining = stat.st_size - cursor.offset
                         while remaining > 0 and (drain or budget > 0):
+                            if drain_budget is not None:
+                                drain_budget.checkpoint()
                             chunk = handle.read(min(_LIMIT, remaining, _LIMIT if drain else budget))
                             if not chunk:
                                 break

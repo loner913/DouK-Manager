@@ -342,7 +342,7 @@ class ActionWorkerTests(unittest.TestCase):
             isChecked=lambda: False,
             setChecked=Mock(),
         )
-        window.queue_pause_button = SimpleNamespace(setText=Mock())
+        window.queue_pause_button = SimpleNamespace(setText=Mock(), setEnabled=Mock())
         window.shutdown_timer = None
         window._download_summary_binding = None
         window._background_generations = {}
@@ -1244,13 +1244,113 @@ class ActionWorkerTests(unittest.TestCase):
             task_log=Path("Data/DownloadTask_A4.log"),
         )
         window.controller.create_task.return_value = task
-        window.controller.start_current_download = Mock(return_value=run)
+        def start(*args, **kwargs):
+            window.controller.engine.current = run
+            return run
+
+        window.controller.start_current_download = Mock(side_effect=start)
+        window._launch = None
+        window.queue_cancel_button = Mock()
+        window._update_interruption_controls = Mock()
+        window._submit_background = Mock(return_value="prepare")
 
         MainWindow._create_task(window, activate=True, start=True)
 
+        window.controller.start_current_download.assert_not_called()
+        spec, action = window._submit_background.call_args.args
+        self.assertEqual(spec.task_type, "download_start")
+        callbacks = window._submit_background.call_args.kwargs
+        token = action(None)
+        self.assertEqual(token, id(run))
+        callbacks["on_success"](token)
+        self.assertIsNone(window.queue_current)
+        callbacks["on_removed"]()
+        self.assertIsNone(window.controller._download_preparing)
         self.assertIs(window.queue_current, run)
         self.assertTrue(window.queue_summaries_complete)
         self.assertTrue(window.queue_summaries_reliable)
+
+    def test_cancel_while_waiting_for_resource_revokes_launch(self) -> None:
+        window = self._window_harness()
+        window._launch = window._waiting_launch = window.queue_current = None
+        window.queue_cancel_button = Mock()
+        window._update_interruption_controls = Mock()
+        window._confirm_cancel_all_downloads = Mock(return_value=True)
+        window._background_bindings = {}
+        start = Mock()
+
+        def blocked(spec, action, **callbacks):
+            callbacks["on_resource_conflict"]([SimpleNamespace(task_id="occupied")])
+
+        window._submit_background = Mock(side_effect=blocked)
+        window._submit_download_start(start, output=window.queue_output, source="queue")
+        self.assertTrue(window._download_run_blocks_close())
+        window._submit_download_start(start, output=window.queue_output, source="queue")
+        window._cancel_all_downloads()
+        window.queue_pause_button.setEnabled.assert_called_with(False)
+        window._on_background_task_removed("occupied")
+        window._submit_background.assert_called_once()
+        start.assert_not_called()
+        self.assertIsNone(window._launch)
+        self.assertIsNone(window.controller._download_preparing)
+        self.assertFalse(window.queue_active)
+        self.assertFalse(window._download_run_blocks_close())
+        window.controller.release_download_lifecycle.assert_called_once()
+
+    def test_resume_cancel_before_admission_honors_pending_restore(self) -> None:
+        for pending in (False, True):
+            with self.subTest(pending=pending):
+                window = self._window_harness()
+                window._launch = window._waiting_launch = window.queue_current = None
+                window.queue_cancel_button = Mock()
+                window._update_interruption_controls = Mock()
+                window._confirm_cancel_all_downloads = Mock(return_value=True)
+                window._background_bindings = {}
+                window.controller.interrupted_queue = SimpleNamespace(
+                    blocking=False, activation=SimpleNamespace(pending=lambda: pending)
+                )
+                start = Mock()
+
+                def blocked(spec, action, **callbacks):
+                    callbacks["on_resource_conflict"]([SimpleNamespace(task_id="occupied")])
+
+                window._submit_background = Mock(side_effect=blocked)
+                window._submit_download_start(start, output=window.queue_output, source="resume")
+                window._cancel_all_downloads()
+                window._on_background_task_removed("occupied")
+                start.assert_not_called()
+                self.assertIsNone(window._launch)
+                self.assertIsNone(window.controller._download_preparing)
+                self.assertEqual(window.queue_active, pending)
+                self.assertEqual(window.controller.release_download_lifecycle.call_count, int(not pending))
+                window._start_next_queue_item.assert_not_called()
+
+    def test_start_log_failure_cannot_drop_owned_process_or_advance_queue(self) -> None:
+        window = self._window_harness()
+        window._launch = window.queue_current = None
+        window.queue_cancel_button = Mock()
+        window._update_interruption_controls = Mock()
+        window._submit_background = Mock(return_value="prepare")
+        run = SimpleNamespace(process=SimpleNamespace(pid=123), running=True,
+                              task_log=Path("Data/DownloadTask_A4.log"))
+
+        def start():
+            window.controller.engine.current = run
+            raise OSError("start log unavailable")
+
+        window._submit_download_start(start, output=window.queue_output, source="current")
+        _, action = window._submit_background.call_args.args
+        callbacks = window._submit_background.call_args.kwargs
+        with self.assertRaises(OSError) as failure:
+            action(None)
+        callbacks["on_failure"](failure.exception)
+        callbacks["on_removed"]()
+        self.assertIs(window.queue_current, run)
+        self.assertTrue(window._download_run_blocks_close())
+        self.assertTrue(window.controller._download_lifecycle_active)
+        self.assertFalse(window.queue_summaries_reliable)
+        self.assertFalse(window.queue_pending)
+        window.controller.release_download_lifecycle.assert_not_called()
 
     def test_activate_selected_task_is_blocked_while_summary_holds_queue(self) -> None:
         window = self._window_harness()

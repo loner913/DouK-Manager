@@ -1,6 +1,6 @@
-# DouK 全流程一体化管理器 V0.1.8
+# DouK 全流程一体化管理器 V0.1.9
 
-**Windows X64 便携版 · 候选版本**　[版本说明](RELEASE-NOTES-v0.1.8.md) · [更新日志](CHANGELOG.md) · [版本历史](#版本历史)
+**V0.1.9 开发中**　[开发版说明](RELEASE-NOTES-v0.1.9.md) · [下载正式版 v0.1.8](https://github.com/loner913/DouK-Manager/releases/tag/v0.1.8) · [更新日志](CHANGELOG.md) · [版本历史](#版本历史)
 
 DouK Manager 将账号采集、任务编排、下载监控和结果核对放在一个工作区。实际下载由单独安装的 DouK-Downloader 执行。左上角显示管理器版本，下载引擎的版本和核验结果在「设置 → 引擎维护」查看。
 
@@ -108,14 +108,20 @@ DouK Manager 将账号采集、任务编排、下载监控和结果核对放在�
 
 ## 便携包核对
 
-打包完成后，从 GitHub Actions 的对应构建下载 `DouK-Manager_Windows_X64-v0.1.8-<ref>-run-<run>-<sha>`。解开外层 Artifact 后，在含有以下两个文件的目录中运行 PowerShell。
+从 [v0.1.8 发布页](https://github.com/loner913/DouK-Manager/releases/tag/v0.1.8) 下载 `DouK-Manager_Windows_X64.zip` 和 `DouK-Manager_Windows_X64.zip.sha256`，放在同一目录。请选择这两个附件，GitHub 自动生成的 Source code 压缩包只含源码。
+
+如果从 GitHub Actions 获取构建产物，请先解开外层压缩包，再核对其中的便携 ZIP 和校验文件。
+
+在这两个文件所在的目录打开 PowerShell，执行以下命令。
 
 ```powershell
 Get-FileHash -Algorithm SHA256 -LiteralPath .\DouK-Manager_Windows_X64.zip
 Get-Content -LiteralPath .\DouK-Manager_Windows_X64.zip.sha256
 ```
 
-比较第一条命令输出的 Hash 与校验文件中的 SHA-256，忽略字母大小写。两者一致后解压内层 ZIP，核对 `BUILD-INFO.txt` 的版本和提交是否与目标构建一致。校验值不一致时请停止使用该包。
+对照第一条命令输出的 Hash、校验文件和发布页列出的 SHA-256，忽略字母大小写。如有不同，请停止使用该包。三者一致后，完整解压便携 ZIP，保留 `DouKManager.exe` 旁的 `_internal` 目录。
+
+v0.1.8 正式版采用 [Windows 构建 134](https://github.com/loner913/DouK-Manager/actions/runs/51952800677)。打开 `BUILD-INFO.txt`，确认版本为 `0.1.8`，提交为 `d3bcd43`。
 
 ### 源码运行与自动检查
 
@@ -132,7 +138,8 @@ Get-Content -LiteralPath .\DouK-Manager_Windows_X64.zip.sha256
 
 | 版本 | 定位 | 主要新增与修复 |
 | --- | --- | --- |
-| [v0.1.8](RELEASE-NOTES-v0.1.8.md) | 当前候选版 | 账号结果和日期预览、队列计时与统计、引擎核验与版本对比、多模板下载诊断 |
+| [v0.1.9](RELEASE-NOTES-v0.1.9.md) | 开发中 | 下载期间的窗口响应、后台启动与取消、日志增量读取 |
+| [v0.1.8](RELEASE-NOTES-v0.1.8.md) | 正式版 | 账号结果和日期预览、队列计时与统计、引擎核验与版本对比、多模板下载诊断 |
 | [v0.1.7](RELEASE-NOTES-v0.1.7.md) | 主页、观察名单与统一界面 | 账号主页入口、独立 W 身份与安全转正、Startup 六文件保护、三策略主题、11 页统一界面和完整使用手册 |
 | [v0.1.6](RELEASE-NOTES-v0.1.6.md) | 账号、日志与引擎安全 | mark 归类修复、日志安全统计与脱敏、下载引擎回退、账号健康审计与生命周期管理 |
 | [v0.1.5](RELEASE-NOTES-v0.1.5.md) | 后台安全、结果看板与稳定化 | 三阶段后台生命周期与只读结果看板；大账号智能跳过预览可滚动；主窗口安全记忆尺寸、位置和最大化状态 |

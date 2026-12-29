@@ -22,10 +22,13 @@ class DirectoryIdentity:
 
     @classmethod
     def capture(cls, directory: Path, boundary: Path) -> DirectoryIdentity:
+        # Only the exact same Path object denotes a self-boundary. Do not
+        # infer this from case-insensitive path equality or reuse across reads.
+        self_bound = directory is boundary
         configured = directory.absolute()
-        boundary = boundary.absolute()
+        boundary = configured if self_bound else boundary.absolute()
         resolved = configured.resolve(strict=True)
-        resolved_boundary = boundary.resolve(strict=True)
+        resolved_boundary = resolved if self_bound else boundary.resolve(strict=True)
         if not resolved.is_relative_to(resolved_boundary):
             raise UnsafeSearchPath("来源目录越出受控根目录")
         metadata = resolved.stat()

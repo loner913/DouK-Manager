@@ -23,6 +23,7 @@ from ..pages.legacy_page import ModernLegacyPage
 from ..pages.completed_overview import CompletedOverviewPage
 from ..pages.feature_reflow import _REFLOWERS
 from ..pages.overview_page import ModernOverviewPage
+from douk_manager.core.log_scan_budget import note_page_change
 from douk_manager.core.search_index import SearchIndex, SearchMatch, AccountIdentity
 from douk_manager.core.search_paths import FileIdentity
 from douk_manager.startup import StartupState
@@ -376,13 +377,11 @@ class ModernMainWindow(LegacyMainWindow):
             else "\n".join(f"警告：{warning}" for warning in model.report.warnings)))
         self._update_profile_button_states()
         self._sync_account_search_gates()
-        self._sync_account_audit_page()
 
     def _apply_account_audit_report(self, report):
         # Keep the original report/result workflow and automatic re-audit after apply.
         super()._apply_account_audit_report(report)
         self._refresh_account_master()
-        self._sync_account_audit_page()
 
     def _selected_account_audit_a_number(self):
         model = getattr(self, "_account_audit_model", None)
@@ -449,7 +448,6 @@ class ModernMainWindow(LegacyMainWindow):
     def _update_account_audit_pending(self):
         super()._update_account_audit_pending()
         self._sync_account_search_gates()
-        self._sync_account_audit_page()
 
     def _preview_and_apply_account_audit(self):
         self._refresh_account_master()
@@ -461,7 +459,7 @@ class ModernMainWindow(LegacyMainWindow):
 
     def _sync_account_audit_page(self):
         presenter = getattr(self, "_audit_page_presenter", None)
-        if presenter is not None:
+        if presenter is not None and self.tabs.currentIndex() == self.audit_tab_index:
             presenter.sync()
 
     def _start_account_audit_scan(self):
@@ -1012,6 +1010,10 @@ class ModernMainWindow(LegacyMainWindow):
         slug = route.removeprefix(prefix)
         for index in range(self.tabs.count()):
             if self._route_for_index(index) == f"page:{slug}":
+                if index != self.tabs.currentIndex():
+                    # setCurrentIndex can lay out the new page before it
+                    # emits currentChanged. Give this work a head start.
+                    note_page_change()
                 self.tabs.setCurrentIndex(index)
                 return
 

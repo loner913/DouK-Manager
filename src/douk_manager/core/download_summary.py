@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Iterator
 
 from douk_manager.core.account_identity import log_identity_tokens
+from douk_manager.core.log_scan_budget import LogScanBudget
 from douk_manager.core.selector import compact_numbers
 
 
@@ -24,6 +25,7 @@ class NativeLogState:
     path: Path
     size: int
     mtime_ns: int
+    identity: tuple[int, int] | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -584,7 +586,8 @@ def snapshot_native_logs(log_dir: Path) -> tuple[NativeLogState, ...]:
             stat = path.stat()
         except OSError:
             continue
-        states.append(NativeLogState(path.resolve(), stat.st_size, stat.st_mtime_ns))
+        states.append(NativeLogState(path.resolve(), stat.st_size, stat.st_mtime_ns,
+                                     (stat.st_dev, stat.st_ino)))
     return tuple(states)
 
 
@@ -725,7 +728,7 @@ def _segment_task_events(
             anchors += 1
             if anchors > 1:
                 return (0,)  # Multiple runs in one byte range cannot be separated safely.
-        if match := _BATCH_FAILURE.search(line):
+        if "accounts_urls" in line and (match := _BATCH_FAILURE.search(line)):
             prefetched.append(int(match[1]))
             continue
         start_match = _START_RE.search(line)
@@ -879,7 +882,7 @@ def parse_download_summary(
         for line in lines:
             if context is not None:
                 context.raise_if_cancelled()
-            if match := _BATCH_FAILURE.search(line):
+            if "accounts_urls" in line and (match := _BATCH_FAILURE.search(line)):
                 index = int(match[1])
                 if (index not in plan_by_index or index in pre_start_indices
                         or index in observed_started_indices or index <= last_event_index):
@@ -1072,7 +1075,7 @@ def _consume_account_line(
         else:
             block.logged_mark_mismatch = True
 
-    if ("开始提取作品数据" in line or "开始下载作品文件" in line
+    if not block.work_signal and ("开始提取作品数据" in line or "开始下载作品文件" in line
             or "文件下载成功" in line or "下载中断" in line
             or re.search(r"(?:获取|提取)(?:到|了)?\s*[1-9]\d*\s*个?作品", line)):
         block.work_signal = True
@@ -1200,17 +1203,20 @@ def _iter_segment_lines(segment: NativeLogSegment, *, context=None) -> Iterator[
                 break
         decoder = getincrementaldecoder("utf-8-sig")(errors="replace")
         buffer = ""
+        budget = LogScanBudget()
         while remaining > 0:
+            budget.checkpoint()
             if context is not None:
                 context.raise_if_cancelled()
             chunk = handle.read(min(_READ_CHUNK_SIZE, remaining))
             if not chunk:
                 raise _LogReadError("原生日志在声明片段结束前提前结束。")
             remaining -= len(chunk)
-            decoded = decoder.decode(chunk, final=False)
-            buffer += decoded
-            while "\n" in buffer:
-                line, buffer = buffer.split("\n", 1)
+            # Split once per chunk. Repeatedly slicing the unconsumed suffix
+            # made large logs quadratic in the number of records per chunk.
+            lines = (buffer + decoder.decode(chunk, final=False)).split("\n")
+            buffer = lines.pop()
+            for line in lines:
                 if len(line.encode("utf-8")) > _MAX_BUFFERED_LINE_SIZE:
                     raise _LogReadError("原生日志单行长度超过解析上限。")
                 if "\ufffd" in line:

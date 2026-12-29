@@ -8,6 +8,7 @@ import hashlib
 import json
 import time
 from ctypes import wintypes
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -31,6 +32,8 @@ from douk_manager.core.download_summary import (
 from douk_manager.core.task_dates import TaskDateError, validate_active
 from douk_manager.core.json_store import read_json, write_json_atomic
 from douk_manager.core.download_progress import DownloadProgressSnapshot, ProgressSampler
+from douk_manager.core.interruption_probe import InterruptionProbe
+from douk_manager.core.download_launch import check_launch_cancelled
 from douk_manager.core.locks import critical_section
 from douk_manager.core.log_stats import (
     LogStats,
@@ -101,6 +104,8 @@ class EngineRun:
     _progress_sampler: ProgressSampler | None = field(default=None, init=False, repr=False, compare=False)
     _progress_snapshot: DownloadProgressSnapshot | None = field(default=None, init=False, repr=False, compare=False)
     _progress_released: bool = field(default=False, init=False, repr=False, compare=False)
+    _stop_probe: InterruptionProbe | None = field(default=None, init=False, repr=False, compare=False)
+    _live_read: Future[bool] | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def selected_accounts(self) -> int:
@@ -179,6 +184,7 @@ class EngineService:
         self.config = config
         self.backup = backup
         self.current: EngineRun | None = None
+        self._live_reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="download-log")
         self._log_stats_results: dict[str, tuple[LogStats, str]] = {}
 
     def probe_external_running(self) -> ProcessProbe:
@@ -342,7 +348,9 @@ class EngineService:
         process = None
         activated = False
         task_log = self.paths.download_task_logs / f"DownloadTask_{datetime.now():%Y-%m-%d_%H-%M-%S-%f}.log"
+        check_launch_cancelled()
         with critical_section(self.paths.lock_file):
+            check_launch_cancelled()
             if self.external_running():
                 raise EngineError("下载引擎已经在运行。")
             engine_mutex = _WindowsEngineMutex.acquire(self.paths.engine_exe)
@@ -430,6 +438,7 @@ class EngineService:
                         ),
                     ]
                     popen_options = engine_mutex.popen_options()
+                check_launch_cancelled()
                 try:
                     process = subprocess.Popen(
                         command,
@@ -712,33 +721,29 @@ class EngineService:
 
         if run.mode != ENGINE_MODE_BATCH:
             return False
-        before_by_path = {
-            str(state.path.resolve()).casefold(): state
-            for state in run.native_log_snapshot
-        }
-        if not run.native_log_dir.is_dir():
+        if run._stop_probe is None:
+            run._stop_probe = InterruptionProbe(run.native_log_snapshot)
+        return run._stop_probe.scan(run.native_log_dir, self._EXPLICIT_INTERRUPTION_MARKERS)
+
+    def _read_live_log(self, run: EngineRun) -> bool:
+        if run._progress_released:
             return False
-        for path in run.native_log_dir.glob("*.log"):
-            try:
-                resolved = path.resolve()
-                size = resolved.stat().st_size
-            except OSError:
-                continue
-            previous = before_by_path.get(str(resolved).casefold())
-            offset = previous.size if previous is not None else 0
-            if size <= offset:
-                continue
-            try:
-                with resolved.open("rb") as handle:
-                    handle.seek(offset)
-                    text = handle.read(size - offset).decode(
-                        "utf-8-sig", errors="replace"
-                    ).casefold()
-            except OSError:
-                continue
-            if any(marker in text for marker in self._EXPLICIT_INTERRUPTION_MARKERS):
-                return True
-        return False
+        detected = run.interruption_detected or self.detect_interruption(run)
+        self.sample_download_progress(run)
+        return detected
+
+    def poll_live_log(self, run: EngineRun) -> bool:
+        """Consume only completed work. Coalesce ticks during a slow read."""
+        previous = run._live_read
+        detected = False
+        if previous is not None:
+            if not previous.done():
+                return False
+            run._live_read = None
+            detected = previous.result()
+        if not run._progress_released and not (detected and not run.interruption_detected):
+            run._live_read = self._live_reader.submit(self._read_live_log, run)
+        return detected
 
     def sample_download_progress(self, run: EngineRun, *, drain=False) -> DownloadProgressSnapshot | None:
         if run.mode != ENGINE_MODE_BATCH:
@@ -827,6 +832,18 @@ class EngineService:
                 ):
                     break
             assert located is not None
+            # No UI wait. Account for the last poll even if the wrapper exited
+            # between ticks, then inspect any remaining bytes before final drain.
+            try:
+                pending = run._live_read
+                if pending is not None and pending.result():
+                    run.interruption_detected = True
+                if not run.interruption_detected:
+                    run.interruption_detected = self.detect_interruption(run)
+            except Exception:
+                # The best-effort live hint must never prevent the authoritative summary.
+                import logging
+                logging.getLogger(__name__).exception("下载结束时读取中断提示失败")
             self.sample_download_progress(run, drain=True)
             summary = parse_download_summary(run.planned_accounts, located, exit_code)
             block = format_summary_for_task_log(summary, ended_at)

@@ -578,7 +578,7 @@ class QueueResults(QFrame):
             }}
         """)
 
-    def _resize_parent(self, changed_card=None):
+    def _resize_parent(self, changed_card=None, *, sync_monitor=True):
         if changed_card is not None:
             # Refresh the card's cached size before the outer layouts read it.
             changed_card.layout().invalidate()
@@ -590,7 +590,8 @@ class QueueResults(QFrame):
         self.setMinimumHeight(minimum)
         self.updateGeometry()
         self.parentWidget().layout().invalidate()
-        self.parentWidget().account_progress._sync_progress_height()
+        if sync_monitor:
+            self.parentWidget().account_progress._sync_progress_height()
 
     def _update_toggle(self):
         action = "收起" if self.toggle.isChecked() else "展开"
@@ -663,7 +664,7 @@ class QueueResults(QFrame):
                 item.setText(text)
                 item.setToolTip(text)
 
-    def refresh(self, timing, progress, status, planned, now):
+    def refresh(self, timing, progress, status, planned, now, *, sync_monitor=True):
         if not timing or not timing.rows:
             self.hide()
             return
@@ -688,7 +689,7 @@ class QueueResults(QFrame):
         summary = timing.summary
         if summary is self._shown and (summary is None or progress == self._progress):
             if first_show or changed:
-                self._resize_parent()
+                self._resize_parent(sync_monitor=sync_monitor)
             return
         if summary is not self._shown:
             self.expand.finish_collapse()
@@ -697,7 +698,7 @@ class QueueResults(QFrame):
         self._progress = progress
         if not isinstance(summary, DownloadSummary):
             self.panel.hide()
-            self._resize_parent()
+            self._resize_parent(sync_monitor=sync_monitor)
             return
         model = present_result(summary, progress)
         issue = model.warning
@@ -726,5 +727,5 @@ class QueueResults(QFrame):
         header_height = self.detail_table.horizontalHeader().sizeHint().height()
         self.detail_table.setFixedHeight(header_height + 35 * min(8, len(model.details)) + 4)
         self.panel.show()
-        self._resize_parent()
+        self._resize_parent(sync_monitor=sync_monitor)
 

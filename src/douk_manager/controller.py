@@ -445,6 +445,9 @@ class ManagerController:
         )
 
     def require_download_lifecycle_idle(self) -> None:
+        launch = getattr(self, "_download_preparing", None)
+        if launch is not None and not launch.owns_current_context():
+            raise ControllerError("下载正在准备，禁止修改配置或重新备份。")
         if getattr(self, "_download_lifecycle_active", False):
             raise ControllerError("下载账号结果汇总或后续动作尚未完成，禁止修改配置或重新备份。")
 

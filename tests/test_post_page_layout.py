@@ -1,5 +1,7 @@
 from __future__ import annotations
+from dataclasses import replace
 import unittest
+from unittest.mock import patch
 from PySide6.QtCore import QTimer,Qt
 from PySide6.QtWidgets import QApplication,QFrame
 from shiboken6 import delete,isValid
@@ -85,6 +87,18 @@ class PostPageLayoutTests(unittest.TestCase):
             self.assertEqual(path.x()-(title.x()+title.width()),16)
             self.assertLess(title.width(),120)
             self.assertTrue(path.text())
+
+    def test_gate_refresh_renders_post_page_only_when_paths_change(self):
+        paths = self.w.controller.paths
+        changed = replace(paths, screenshot_inbox=paths.screenshot_inbox / "moved")
+        with patch.object(self.p, "render", wraps=self.p.render) as render:
+            self.p.sync()
+            render.assert_not_called()
+            with patch.object(self.w.controller, "paths", changed):
+                self.p.sync()
+                self.p.sync()
+            render.assert_called_once_with()
+        self.assertEqual(self.p.state.context("preview"), (str(changed.screenshot_inbox), str(changed.video_root)))
 
     def test_warning_notice_and_changed_cells_follow_active_theme(self):
         from douk_manager.integrations.screenshots import ScreenshotResult

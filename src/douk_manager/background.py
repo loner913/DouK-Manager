@@ -515,6 +515,10 @@ class BackgroundTaskCoordinator(QObject):
             return
         if self._records.get(record.task_id) is not record:
             return
+        # The bound progress callback otherwise keeps worker -> context -> worker
+        # alive after Qt has destroyed the worker. Both terminal signals arrived.
+        if record.operation_context is not None:
+            record.operation_context.set_progress_callback(None)
         self._remember_activity_terminal(record)
         del self._records[record.task_id]
         self.task_removed.emit(record.task_id)

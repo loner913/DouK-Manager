@@ -76,14 +76,14 @@ class PostState:
             return ()
         return self.paths[:2] if self.area_for(kind) == "archive" else self.paths[1:] if self.area_for(kind) == "index" else ("isolated-selftest",)
 
-    def set_paths(self, paths):
+    def set_paths(self, paths) -> bool:
         paths = tuple(str(p) for p in paths)
         if len(paths) != 3 or paths == self.paths:
-            return
+            return False
         previous = self.paths
         self.paths = paths
         if not previous:
-            return
+            return True
         for area, changed in (("archive", previous[:2] != paths[:2]), ("index", previous[1:] != paths[1:])):
             if not changed:
                 continue
@@ -95,6 +95,7 @@ class PostState:
             if area == "archive":
                 self.before = self.current = None
                 self.before_received = self.current_received = ""
+        return True
 
     def begin(self, kind, task_id, context):
         if not task_id or context != self.context(kind):

@@ -238,7 +238,6 @@ class PostPagePresenter(QObject):
         self._built = True
         page.installEventFilter(self)
         self.sync_paths()
-        self.sync()
         self._schedule_geometry()
 
     def _drain(self, layout):
@@ -324,8 +323,8 @@ class PostPagePresenter(QObject):
         if not self._alive():
             return
         paths = self.owner().controller.paths
-        self.state.set_paths((paths.screenshot_inbox, paths.video_root, paths.index_root))
-        if self._built:
+        changed = self.state.set_paths((paths.screenshot_inbox, paths.video_root, paths.index_root))
+        if self._built and changed:
             self.render()
 
     def begin(self, kind, task_id, context):
@@ -351,10 +350,8 @@ class PostPagePresenter(QObject):
             self.render()
 
     def sync(self):
-        if not self._alive() or not self._built:
-            return
-        self.sync_paths()
-        self._schedule_geometry()
+        if self._built:
+            self.sync_paths()
 
     def reveal_index_output(self):
         if not self._alive():

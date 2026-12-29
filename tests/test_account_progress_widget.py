@@ -13,6 +13,35 @@ class AccountProgressWidgetTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls): cls.app=QApplication.instance() or QApplication([])
 
+    def test_repeated_progress_preserves_style_but_updates_data_and_theme(self):
+        class CountStyles(AccountProgressWidget):
+            changes = 0
+            def setStyleSheet(self, style):
+                self.changes += 1
+                super().setStyleSheet(style)
+
+        owner = QWidget()
+        owner._modern_theme = ThemeManager(parent=owner)
+        owner._modern_theme.set_mode(ThemeMode.LIGHT)
+        widget = CountStyles(owner)
+        self.addCleanup(owner.close)
+        snapshot = DownloadProgressSnapshot(10, completed=2, logged_total=10, current=3, last_activity=98)
+        widget.render_progress(snapshot, now=100)
+        previous = widget.changes
+        first_icon = widget.notice_icon.pixmap().cacheKey()
+        for i in range(25):
+            widget.render_progress(replace(snapshot, completed=3, current=4, files=i), now=100)
+        self.assertEqual(widget.done.text(), "3")
+        self.assertEqual(widget.changes, previous)
+        self.assertEqual(widget.notice_icon.pixmap().cacheKey(), first_icon)
+        light = widget.styleSheet()
+        owner._modern_theme.set_mode(ThemeMode.DARK)
+        widget.render_progress(snapshot, now=100)
+        self.assertNotEqual(widget.styleSheet(), light)
+        widget.render_progress(replace(snapshot, completed=10, terminal_count=10), now=100)
+        self.assertEqual(widget.notice.property("progressTone"), "success")
+        self.assertNotEqual(widget.notice_icon.pixmap().cacheKey(), first_icon)
+
     def test_nine_states_and_light_dark_reminder_have_correct_semantics(self):
         owner=QWidget(); owner._modern_theme=ThemeManager(parent=owner)
         widget=AccountProgressWidget(owner); widget.resize(1100,430)

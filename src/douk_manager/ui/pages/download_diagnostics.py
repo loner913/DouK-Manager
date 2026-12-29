@@ -194,6 +194,9 @@ class DiagnosticPanel(QFrame):
         theme = getattr(owner, "_modern_theme", None)
         if theme is not None:
             theme.theme_changed.connect(self.restyle)
+        # Install the ordinary pending/running palette before this card is
+        # mounted in the dashboard's much larger style and layout tree.
+        self.restyle()
         self.hide()
 
     def _build_body(self):
@@ -353,9 +356,17 @@ class DiagnosticPanel(QFrame):
         self.overlap.setVisible(bool(d.both))
         for (cell, label, value),n,tone in zip(self.values,
                 (d.attempted, d.succeeded, d.unknown, d.failed), ("blue","ok","gold","bad")):
-            cell.setObjectName("diag"+(tone if n else "muted"))
+            role = tone if n else "muted"
+            if cell.objectName() != "diag" + role:
+                cell.setObjectName("diag" + role)
+                # The parent stylesheet may be unchanged. Re-evaluate only
+                # the cell whose selector has just changed.
+                cell.style().unpolish(cell)
+                cell.style().polish(cell)
+                cell.update()
             for item in (label,value):
-                item.setProperty("tone", tone if n else "muted")
+                if item.property("tone") != role:
+                    item.setProperty("tone", role)
             value.setText(f"{n:,}")
         self.unknown.setVisible(bool(d.unknown))
         self.unknown.setText(f"{d.unknown:,} 个作品缺少能唯一对应的结果记录，暂不计入成功或失败。")
@@ -367,9 +378,7 @@ class DiagnosticPanel(QFrame):
                              + "无法从这些记录确认文件最终使用的画质。")
 
     def restyle(self, *_):
-        if not self._value:
-            return
-        tone = self._value[-1].tone
+        tone = self._value[-1].tone if self._value else "blue"
         theme = getattr(self.owner, "_modern_theme", None)
         dark = getattr(getattr(theme, "mode", None), "value", "") == "dark"
         c = DARK if dark else LIGHT
@@ -393,18 +402,23 @@ class DiagnosticPanel(QFrame):
         """
         for key,color in bg.items():
             css += f"#diagRoot QFrame#diag{key} {{background:{color};border-radius:8px;}}\n"
-        for label in self.findChildren(QLabel):
-            color = getattr(c, label.property("tone"))
-            weight = 700 if label.property("strong") else 400
-            if not self.compact and label is self.title:
-                color = fg
-            label.setStyleSheet(f"color:{color};font-size:{label.property('px')}px;font-weight:{weight};")
-        self.badge.setStyleSheet(f"font-size:13px; font-weight:700; color:{fg};")
+        # Each setStyleSheet triggers Qt style work even for unchanged text.
+        # Compute overrides first so badges and legend marks are set once.
+        overrides = {self.badge: f"font-size:13px; font-weight:700; color:{fg};"}
         if not self.compact:
-            self.icon.setStyleSheet(f"font-size:14px; font-weight:700; color:{c.surface};")
+            overrides[self.icon] = f"font-size:14px; font-weight:700; color:{c.surface};"
             self.bar.colors = ("#639aff","#41c7b4","#b1a1f8") if dark else ("#3275e3","#13a18f","#8b76d4")
             self.bar.update()
             for (mark,_),color in zip(self.legend,self.bar.colors):
-                mark.setStyleSheet(f"color:{color};font-size:15px;")
-        self.setStyleSheet(css)
+                overrides[mark] = f"color:{color};font-size:15px;"
+        for label in self.findChildren(QLabel):
+            style = overrides.get(label)
+            if style is None:
+                color = fg if not self.compact and label is self.title else getattr(c, label.property("tone"))
+                weight = 700 if label.property("strong") else 400
+                style = f"color:{color};font-size:{label.property('px')}px;font-weight:{weight};"
+            if label.styleSheet() != style:
+                label.setStyleSheet(style)
+        if self.styleSheet() != css:
+            self.setStyleSheet(css)
 

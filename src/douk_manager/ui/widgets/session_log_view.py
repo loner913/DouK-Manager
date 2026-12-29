@@ -126,10 +126,12 @@ class SessionLogChannel(QObject):
         if output is None:
             return
         previous = self.model.snapshot()
-        anchor = output.cursorForPosition(QPoint(2, 2))
-        anchor_block = anchor.blockNumber()
-        anchor_offset = anchor.positionInBlock()
-        anchor_y = output.cursorRect(anchor).top()
+        preserve_anchor = self.paused and not replace
+        if preserve_anchor:
+            anchor = output.cursorForPosition(QPoint(2, 2))
+            anchor_block = anchor.blockNumber()
+            anchor_offset = anchor.positionInBlock()
+            anchor_y = output.cursorRect(anchor).top()
         snapshot = self.model.record(text, replace=replace)
         self.inserting = True
         try:
@@ -150,7 +152,7 @@ class SessionLogChannel(QObject):
             bar = output.verticalScrollBar()
             if not self.paused:
                 bar.setValue(bar.maximum())
-            elif not replace:
+            elif preserve_anchor:
                 lost = max(0, previous.kept + (snapshot.current-previous.current) - snapshot.kept)
                 block = output.document().findBlockByNumber(max(0, anchor_block-lost))
                 if block.isValid():

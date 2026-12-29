@@ -272,17 +272,18 @@ class NavigationSidebar(QWidget):
         for route, item in self._items.items():
             if item.label != label:
                 continue
-            self._badges[route] = count
             button = self._buttons[route]
+            kind = "alert" if urgent else "pending" if count else "none"
+            if self._badges.get(route) == count and button.property("navBadgeKind") == kind:
+                return
+            self._badges[route] = count
             button.setText(str(count) if self._collapsed and count else "" if self._collapsed else label)
             button.setToolTip(f"{label} · 待处理 {count}")
-            button.setProperty(
-                "navBadgeKind",
-                "alert" if urgent else "pending" if count else "none",
-            )
-            button.set_badge(count, button.property("navBadgeKind"))
-            button.style().unpolish(button)
-            button.style().polish(button)
+            button.set_badge(count, kind)
+            if button.property("navBadgeKind") != kind:
+                button.setProperty("navBadgeKind", kind)
+                button.style().unpolish(button)
+                button.style().polish(button)
 
     def route_for_query(self, query: str) -> str | None:
         needle = query.strip().casefold()

@@ -63,13 +63,14 @@ class SessionLog:
         self.error = str(error) or "无法确认会话全文已完整保存。"
 
     def _safe_directory(self, *, create=False) -> None:
-        if not self.directory.resolve().is_relative_to(self.boundary):
-            raise OSError("会话日志目录超出管理器数据边界。")
         if create:
+            if not self.directory.resolve().is_relative_to(self.boundary):
+                raise OSError("会话日志目录超出管理器数据边界。")
             self.directory.mkdir(parents=True, exist_ok=True)
-        if not self.directory.resolve(strict=True).is_relative_to(self.boundary):
+        directory = self.directory.resolve(strict=True)
+        if not directory.is_relative_to(self.boundary):
             raise OSError("会话日志目录边界已改变。")
-        if self.path.is_symlink() or not self.path.resolve().is_relative_to(self.directory.resolve()):
+        if self.path.is_symlink() or not self.path.resolve().is_relative_to(directory):
             raise OSError("会话日志文件路径不安全。")
 
     @staticmethod
@@ -88,8 +89,9 @@ class SessionLog:
 
     def _write(self, text: str, replace: bool) -> None:
         first = self._file_identity is None
-        self._safe_directory(create=first)
-        if not first:
+        if first:
+            self._safe_directory(create=True)
+        else:
             self._check_existing()
         header = f"# DouK UI session: {self.kind}\n" if first else ""
         marker = "\n# --- 当前显示片段替换 ---\n" if replace else ""

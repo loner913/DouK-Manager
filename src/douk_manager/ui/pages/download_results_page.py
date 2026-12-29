@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel, QPushBu
 from shiboken6 import isValid
 
 from ...core.result_history import AccountHistoryRow, ResultPageSnapshot
+from ..label_updates import set_label_text, set_style_property
 from .download_results_presentation import project_result_detail, result_detail_mode
 
 RESULT_ROW_ROLE = int(Qt.ItemDataRole.UserRole) + 74
@@ -342,10 +343,8 @@ class DownloadResultsPresenter(QObject):
             detail = project_result_detail(row, self.snapshot, self.table.item(index, 2).text())
             self.selected_detail = detail
             self.identity.setText(detail.account)
-            self.status_badge.setText(f"●  {detail.status}")
-            self.status_badge.setProperty("downloadResultStatus", str(getattr(row.status, "value", row.status)))
-            self.status_badge.style().unpolish(self.status_badge)
-            self.status_badge.style().polish(self.status_badge)
+            set_label_text(self.status_badge, f"●  {detail.status}")
+            set_style_property(self.status_badge, "downloadResultStatus", str(getattr(row.status, "value", row.status)))
             self.extra.setVisible(detail.anomaly)
             self.values['ended'].setText(detail.ended)
             self.values['template'].setText(detail.template)

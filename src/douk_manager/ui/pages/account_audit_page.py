@@ -308,6 +308,7 @@ class AuditPagePresenter(QObject):
         owner.account_audit_table.selectionModel().selectionChanged.connect(self.sync)
         owner._account_audit_model.modelReset.connect(self.sync)
         owner.account_audit_output.textChanged.connect(self.sync)
+        self.page.installEventFilter(self)
         self.sync()
 
     def _drain(self, layout):
@@ -334,6 +335,8 @@ class AuditPagePresenter(QObject):
         owner = self._owner()
         if self._syncing or not isValid(self) or owner is None or not isValid(owner) or not isValid(self.page):
             return
+        if not self.page.isVisible():
+            return  # Show projects the latest model, including changes while hidden.
         self._syncing = True
         try:
             model = owner._account_audit_model
@@ -371,10 +374,14 @@ class AuditPagePresenter(QObject):
                       "尚未审计" if not model.report else "已完成")
             if not busy and ("失败" in progress or "取消" in progress):
                 status = "失败" if "失败" in progress else "已取消"
-            self.status.setText(status)
-            self.status.setProperty("auditState", "busy" if busy else "warning" if status != "已完成" else "success")
-            self.status.style().unpolish(self.status)
-            self.status.style().polish(self.status)
+            if self.status.text() != status:
+                self.status.setText(status)
+            state = "busy" if busy else "warning" if status != "已完成" else "success"
+            if self.status.property("auditState") != state:
+                self.status.setProperty("auditState", state)
+                self.status.style().unpolish(self.status)
+                self.status.style().polish(self.status)
+                self.status.update()
             if rows and selected:
                 self._sync_details(owner, model, rows[0].row(), len(selected))
         finally:
@@ -428,7 +435,10 @@ class AuditPagePresenter(QObject):
             self._fitting_details = False
 
     def eventFilter(self, watched, event):
-        if event.type() == QEvent.Type.Resize:
+        if watched is self.page:
+            if event.type() == QEvent.Type.Show:
+                self.sync()
+        elif event.type() == QEvent.Type.Resize:
             self._fit_details_content()
         return False
 
