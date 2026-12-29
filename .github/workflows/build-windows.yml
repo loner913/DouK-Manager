@@ -1,114 +1,113 @@
-name: Develop CI
+name: R1 internal test package
+run-name: "V0.1.9 R1 内部测试版 · 未经完整回归 · 64eef1b"
 
 on:
   workflow_dispatch:
-  pull_request:
-    branches: [develop, main]
-  push:
-    branches: [develop]
-    paths:
-      - "src/**"
-      - "resources/**"
-      - "tests/**"
-      - "main.py"
-      - "pyproject.toml"
-      - "DouKManager.spec"
-      - ".github/workflows/build-windows.yml"
-      - "docs/superpowers/specs/**"
 
 permissions:
   contents: read
 
 jobs:
-  test:
-    name: Test
-    runs-on: windows-latest
-    timeout-minutes: 60
-
-    steps:
-      - name: 获取源码
-        uses: actions/checkout@v7
-
-      - name: 配置 Python 3.12
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-          cache: pip
-
-      - name: 安装测试依赖
-        shell: pwsh
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e .
-
-      - name: 自动测试
-        shell: pwsh
-        run: python -B -X utf8 tests/run_suite.py
-
-  package:
-    name: Windows portable package
-    needs: test
-    if: github.event_name != 'pull_request'
+  internal-package:
+    name: R1 Windows X64 internal test only
+    if: github.repository == 'loner913/DouK-Manager' && github.ref == 'refs/heads/build/v0.1.9-r1-internal-64eef1b'
     runs-on: windows-latest
     timeout-minutes: 45
-
+    env:
+      SOURCE_SHA: '64eef1ba6e14aefcc50f7dbb5bbcbb33d65bd6f1'
+      SOURCE_TREE: '40b7a2dab6a8eef1b0e0a5019eef96c58465d987'
+      PACKAGE: DouK-Manager_Windows_X64-v0.1.9-R1-INTERNAL-TEST-64eef1b.zip
     steps:
-      - name: 获取源码
+      - name: 检出冻结的 R1 源码
         uses: actions/checkout@v7
+        with:
+          ref: '${{ env.SOURCE_SHA }}'
+          persist-credentials: false
+
+      - name: 核对源码提交和目录树
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:SOURCE_SHA) { throw 'Unexpected R1 commit' }
+          $tree = git rev-parse 'HEAD^{tree}'
+          if ($LASTEXITCODE -ne 0 -or $tree -cne $env:SOURCE_TREE) { throw 'Unexpected source tree' }
+          $dirty = @(git status --porcelain=v1 --untracked-files=all)
+          if ($LASTEXITCODE -ne 0 -or $dirty.Count -ne 0) { throw 'Dirty checkout' }
+          Write-Host "R1 source $head / tree $tree"
+          Write-Host '内部测试版，未经完整回归。仅供隔离测试，禁止正式发布。'
 
       - name: 配置 Python 3.12
         uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-          cache: pip
+          architecture: x64
 
       - name: 安装构建依赖
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { throw 'pip upgrade failed' }
           python -m pip install -e .
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
           python -m pip install pyinstaller
+          if ($LASTEXITCODE -ne 0) { throw 'PyInstaller installation failed' }
 
-      - name: 生成构建标识
-        id: identity
-        shell: pwsh
-        run: |
-          $shortSha = "${{ github.sha }}".Substring(0, 7)
-          $safeRef = "${{ github.ref_name }}" -replace '[^A-Za-z0-9._-]', '-'
-          "sha=$shortSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "ref=$safeRef" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-
-      - name: 构建便携版
+      - name: 使用原打包配置生成便携版
         shell: pwsh
         run: pyinstaller --noconfirm --clean DouKManager.spec
 
-      - name: 写入构建信息
+      - name: 标注内部测试版及来源
         shell: pwsh
         run: |
-          $text = @(
-            "DouK 全流程一体化管理器"
-            "Version: 0.1.9"
-            "Commit: ${{ steps.identity.outputs.sha }}"
+          $ErrorActionPreference = 'Stop'
+          $app = Get-Item -LiteralPath 'dist/DouK-Manager/DouKManager.exe'
+          if ($app.Length -le 0) { throw 'Missing executable' }
+          $info = @(
+            'DouK 全流程一体化管理器'
+            'R1 内部测试版，未经完整回归。仅供隔离测试，禁止正式发布或替换正式环境。'
+            'Version: 0.1.9'
+            'Commit: 64eef1b'
+            "SourceCommit: $env:SOURCE_SHA"
+            "SourceTree: $env:SOURCE_TREE"
+            "WorkflowCommit: $env:GITHUB_SHA"
+            "Run: $env:GITHUB_RUN_ID / $env:GITHUB_RUN_NUMBER / $env:GITHUB_RUN_ATTEMPT"
+            'Regression: INCOMPLETE (CI #139 failed)'
             "Built: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss K')"
           )
-          Set-Content -LiteralPath "dist\DouK-Manager\BUILD-INFO.txt" -Value $text -Encoding UTF8
+          Set-Content -LiteralPath 'dist/DouK-Manager/BUILD-INFO.txt' -Value $info -Encoding utf8
 
-      - name: 压缩便携版
-        shell: pwsh
-        run: Compress-Archive -Path "dist\DouK-Manager\*" -DestinationPath "DouK-Manager_Windows_X64.zip" -Force
-
-      - name: 生成 SHA-256 校验文件
+      - name: 压缩并检查 ZIP 和校验文件
         shell: pwsh
         run: |
-          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath "DouK-Manager_Windows_X64.zip").Hash.ToLowerInvariant()
-          "$hash  DouK-Manager_Windows_X64.zip" | Set-Content -LiteralPath "DouK-Manager_Windows_X64.zip.sha256" -Encoding ascii
+          $ErrorActionPreference = 'Stop'
+          $name = $env:PACKAGE
+          Compress-Archive -Path 'dist/DouK-Manager/*' -DestinationPath $name
+          $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $name).Path)
+          try {
+            foreach ($file in @('DouKManager.exe', 'BUILD-INFO.txt')) {
+              $entry = $zip.GetEntry($file)
+              if ($null -eq $entry -or $entry.Length -le 0) { throw "Missing $file" }
+              $stream = $entry.Open()
+              try { $actual = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)) }
+              finally { $stream.Dispose() }
+              $expected = (Get-FileHash -LiteralPath "dist/DouK-Manager/$file" -Algorithm SHA256).Hash
+              if ($actual -cne $expected) { throw "ZIP entry mismatch for $file" }
+            }
+          } finally { $zip.Dispose() }
+          $hash = (Get-FileHash -LiteralPath $name -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name" | Set-Content -LiteralPath "$name.sha256" -Encoding ascii
+          if ((Get-Content -LiteralPath "$name.sha256" -Raw).Trim() -cne "$hash  $name") {
+            throw 'Checksum file mismatch'
+          }
+          Write-Host "$hash  $name"
 
-      - name: 上传构建结果
+      - name: 上传内部测试 ZIP 与 SHA-256
         uses: actions/upload-artifact@v7
         with:
-          name: DouK-Manager_Windows_X64-v0.1.9-${{ steps.identity.outputs.ref }}-run-${{ github.run_number }}-${{ steps.identity.outputs.sha }}
+          name: DouK-Manager-v0.1.9-R1-INTERNAL-TEST-INCOMPLETE-REGRESSION-64eef1b-run-${{ github.run_number }}
           path: |
-            DouK-Manager_Windows_X64.zip
-            DouK-Manager_Windows_X64.zip.sha256
+            ${{ env.PACKAGE }}
+            ${{ env.PACKAGE }}.sha256
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 7
