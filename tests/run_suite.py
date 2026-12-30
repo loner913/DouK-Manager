@@ -10,12 +10,17 @@ import unittest
 
 
 _GITHUB_ACTIONS = os.environ.get("GITHUB_ACTIONS") == "true"
-# These recovery tests have stalled in a shared Qt event loop. Run each
-# once with a fresh QApplication, before starting the rest of the CI suite.
+# Use a fresh QApplication for the recovery tests that stalled in CI and
+# the native hover check that was running when the shared process exited.
 _RECOVERY_CLASS = "test_queue_interruption_integration.ResumeExitCoordinatorTests"
+_HOVER_TEST = (
+    "test_phase3_remaining_text_contrast.RemainingTextContrastQtTests."
+    "test_actual_filter_and_status_hover_use_native_style_rendering"
+)
 _CI_ISOLATED = (
     f"{_RECOVERY_CLASS}.test_abnormal_exit_summary_failure_recovers_before_cleanup_and_closes",
     f"{_RECOVERY_CLASS}.test_summary_removal_during_running_cancel_waits_for_recovery",
+    _HOVER_TEST,
 )
 
 
@@ -144,9 +149,23 @@ def main(test_names: list[str]) -> int:
     os.chdir(run)
     sys.path[:0] = [os.fspath(repo / "src"), os.fspath(repo), os.fspath(tests)]
 
+    # The 2560x1400 window puts the hover targets outside Qt's default
+    # 800x800 offscreen desktop. Leave room for the window frame as well.
+    hover_ci = _GITHUB_ACTIONS and sys.platform == "win32" and test_names == [_HOVER_TEST]
+    if hover_ci:
+        (run / "hover-screen.json").write_text(
+            '{"screens":[{"width":3200,"height":1800}]}', encoding="utf-8"
+        )
+        # Qt separates platform options with colons, so avoid a drive letter.
+        os.environ["QT_QPA_PLATFORM"] = "offscreen:configfile=hover-screen.json"
+
     print(f"Test data: {run}", flush=True)
     # Qt's offscreen plugin does not reliably load the Windows UI fonts itself.
     app = initialize_windows_qt(run / "qt-fonts") if sys.platform == "win32" else None
+    if hover_ci:
+        screen = app.primaryScreen().availableGeometry()
+        if screen.width() < 2560 or screen.height() < 1400:
+            raise RuntimeError("Offscreen desktop is too small for the hover test")
     loader = unittest.defaultTestLoader
     suite = loader.loadTestsFromNames(test_names) if test_names else loader.discover(os.fspath(tests))
     isolated = _GITHUB_ACTIONS and len(test_names) == 1 and test_names[0] in _CI_ISOLATED
