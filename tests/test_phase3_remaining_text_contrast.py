@@ -3,6 +3,7 @@
 from collections import Counter
 import re
 import unittest
+from unittest.mock import patch
 
 from PySide6.QtCore import QPoint
 from PySide6.QtGui import QPalette
@@ -175,7 +176,11 @@ class RemainingTextContrastQtTests(unittest.TestCase):
 
     def test_actual_filter_and_status_hover_use_native_style_rendering(self):
         w = self.window
-        w.navigate_to_page_label('总览')
+        # Navigation starts a log read, and a slow theme change can trigger
+        # a catch-up reminder refresh. Keep both workers out of mouse dispatch.
+        w.watchlist_reminder_timer.stop()
+        self.enterContext(patch.object(w.modern_overview, 'request_real_dashboard_refresh'))
+        self.assertTrue(w.navigate_to_page_label('总览'))
         w.modern_header._toggle_status_panel()
         panel = w.modern_header._status_menu_panel
         overview = tuple(button for button in w.modern_overview.findChildren(
@@ -190,6 +195,7 @@ class RemainingTextContrastQtTests(unittest.TestCase):
                 button.setEnabled(True)
                 panel.setVisible(button is status)
                 self.app.processEvents()
+                self.assertFalse(w.coordinator.has_active_tasks())
                 QTest.mouseMove(w, QPoint(400, 90), 20)
                 QTest.mouseMove(button, button.rect().center(), 20)
                 self.app.processEvents()
